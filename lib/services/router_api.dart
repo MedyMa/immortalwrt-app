@@ -502,6 +502,13 @@ class RouterApi {
           : error('wifi'),
       metricsError: error('metrics'),
       sfpError: error('sfp'),
+      hnatEnabled: data('ppe') == null
+          ? previous?.hnatEnabled
+          : switch (data('ppe')?['HNAT_ENABLED']) {
+              true || 1 || '1' => true,
+              false || 0 || '0' => false,
+              _ => null,
+            },
       ppeTables: data('ppe') == null
           ? previous?.ppeTables ?? const []
           : PpeTable.parseAll(data('ppe')),

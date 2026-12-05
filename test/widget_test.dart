@@ -1534,6 +1534,7 @@ void main() {
           .toList();
       expect(bars, hasLength(3));
       expect(bars[0].value, 0);
+      expect(find.text('暂不可用'), findsOneWidget);
       expect(bars[0].semanticsValue, '0.0000%');
       expect(find.text('0.0000%'), findsOneWidget);
       final width = tester

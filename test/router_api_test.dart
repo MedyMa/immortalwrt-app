@@ -260,7 +260,7 @@ void main() {
             return http.Response(
               deny
                   ? '{"result":[6]}'
-                  : '{"result":[0,{"PPE_NUM":"2","BIND_PPE0":"1024","ALL_PPE0":"8192","BIND_PPE1":"0","ALL_PPE1":"8192"}]}',
+                  : '{"result":[0,{"HNAT_ENABLED":"1","PPE_NUM":"2","BIND_PPE0":"1024","ALL_PPE0":"8192","BIND_PPE1":"0","ALL_PPE1":"8192"}]}',
               200,
             );
           }
@@ -270,6 +270,7 @@ void main() {
       await api.login('u', 'p');
       final first = await api.fetch(section: RouterSection.overview);
       expect(methods, contains('luci.turboacc.getMTKPPEStat'));
+      expect(first.hnatEnabled, isTrue);
       expect(first.ppeTables.first.usedPercent, 12.5);
       expect(first.ppeTables.last.usedPercent, 0);
       methods.clear();
@@ -277,6 +278,7 @@ void main() {
         section: RouterSection.live,
         previous: first,
       );
+      expect(live.hnatEnabled, isTrue);
       expect(live.ppeTables.first.bound, 1024);
       expect(methods, ['luci.traffic.getLive']);
       deny = true;

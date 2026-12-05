@@ -550,14 +550,18 @@ class PpeTable {
       return n != null && n >= 0 ? n : null;
     }
 
-    return List.generate(
-      count,
-      (i) => PpeTable(
+    final versioned = (counter(json['STATS_VERSION']) ?? 0) >= 2;
+    return List.generate(count, (i) {
+      final flag = json['AVAILABLE_PPE$i'];
+      if ((versioned || flag != null) && flag != true && counter(flag) != 1) {
+        return PpeTable(index: i);
+      }
+      return PpeTable(
         index: i,
         bound: counter(json['BIND_PPE$i']),
         capacity: counter(json['ALL_PPE$i']),
-      ),
-    );
+      );
+    });
   }
 }
 
@@ -652,6 +656,7 @@ class RouterSnapshot {
     this.wifiError,
     this.metricsError,
     this.sfpError,
+    this.hnatEnabled,
     this.ppeTables = const [],
     this.ppeError,
     this.npu,
@@ -689,6 +694,7 @@ class RouterSnapshot {
   final String? wifiError;
   final String? metricsError;
   final String? sfpError;
+  final bool? hnatEnabled;
   final List<PpeTable> ppeTables;
   final String? ppeError;
   final NpuStatus? npu;

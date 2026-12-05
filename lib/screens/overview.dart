@@ -341,7 +341,11 @@ class _PpeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final unavailable = snapshot.ppeError != null || snapshot.ppeTables.isEmpty;
+    final disabled = snapshot.hnatEnabled == false && snapshot.ppeError == null;
+    final tables = disabled || (!offline && snapshot.ppeError != null)
+        ? const <PpeTable>[]
+        : snapshot.ppeTables;
+    final unavailable = !tables.any((table) => table.usedPercent != null);
     final percentageStyle = TextStyle(
       fontSize: 12,
       fontWeight: FontWeight.w600,
@@ -350,7 +354,7 @@ class _PpeCard extends StatelessWidget {
     );
     // Reserve only the widest current percentage, so small values stay compact.
     var percentageWidth = 0.0;
-    for (final table in snapshot.ppeTables) {
+    for (final table in tables) {
       final painter = TextPainter(
         text: TextSpan(
           text: table.usedPercent == null
@@ -384,8 +388,10 @@ class _PpeCard extends StatelessWidget {
               _Pill(
                 offline
                     ? '连接中断'
+                    : disabled
+                    ? '已停用'
                     : unavailable
-                    ? '未获取'
+                    ? '暂不可用'
                     : '已启用',
                 offline
                     ? _red
@@ -395,11 +401,11 @@ class _PpeCard extends StatelessWidget {
               ),
             ],
           ),
-          if (snapshot.ppeTables.isEmpty) ...[
+          if (tables.isEmpty && !disabled) ...[
             const SizedBox(height: 18),
             Text('暂无 PPE 数据', style: _bodyStyle(context)),
           ],
-          for (final table in snapshot.ppeTables) ...[
+          for (final table in tables) ...[
             const SizedBox(height: 22),
             Row(
               children: [
@@ -416,7 +422,9 @@ class _PpeCard extends StatelessWidget {
                 Expanded(
                   flex: 2,
                   child: Text(
-                    '${table.bound ?? '—'} / ${table.capacity ?? '—'}',
+                    table.usedPercent == null
+                        ? '暂不可用'
+                        : '${table.bound} / ${table.capacity}',
                     textAlign: TextAlign.right,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -440,8 +448,8 @@ class _PpeCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 9),
-            if (table.usedPercent != null)
+            if (table.usedPercent != null) ...[
+              const SizedBox(height: 9),
               ClipRRect(
                 borderRadius: BorderRadius.circular(4),
                 child: LayoutBuilder(
@@ -466,6 +474,7 @@ class _PpeCard extends StatelessWidget {
                   },
                 ),
               ),
+            ],
           ],
         ],
       ),

@@ -70,6 +70,20 @@ void main() {
       expect(tables[1].usedPercent, isNull);
       expect(tables[2].usedPercent, isNull);
       expect(tables[3].usedPercent, isNull);
+      final versioned = PpeTable.parseAll({
+        'PPE_NUM': 3,
+        'STATS_VERSION': '2',
+        'AVAILABLE_PPE0': '0',
+        'BIND_PPE0': 1,
+        'ALL_PPE0': 32768,
+        'AVAILABLE_PPE1': '1',
+        'BIND_PPE1': 0,
+        'ALL_PPE1': 32768,
+        'BIND_PPE2': 123,
+        'ALL_PPE2': 32768,
+      });
+      expect(versioned.map((table) => table.bound), [null, 0, null]);
+      expect(versioned.map((table) => table.usedPercent), [null, 0, null]);
       expect(PpeTable.parseAll({'PPE_NUM': '0'}), isEmpty);
       expect(PpeTable.parseAll({'PPE_NUM': '1000000'}), isEmpty);
     },
