@@ -337,7 +337,9 @@ String _npuUsageLabel(RouterSnapshot snapshot, bool offline) {
   // Round half up in milli-percent units, matching Traffic and DPDK.
   final milli = (percent * 1000).round();
   final hundredths = (milli + 5) ~/ 10;
-  return '${(hundredths / 100).toStringAsFixed(2)}%';
+  final below =
+      (hundredths == 9500 || hundredths == 10000) && milli < hundredths * 10;
+  return "${below ? '<' : ''}${(hundredths / 100).toStringAsFixed(2)}%";
 }
 
 class _PpeCard extends StatelessWidget {

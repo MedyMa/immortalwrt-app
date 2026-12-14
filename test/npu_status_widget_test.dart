@@ -58,7 +58,12 @@ void main() {
       (10, false, '0.01%'),
       (1005, false, '1.01%'),
       (12400, false, '12.40%'),
-      (94999, false, '95.00%'),
+      (94994, false, '94.99%'),
+      (94995, false, '<95.00%'),
+      (94999, false, '<95.00%'),
+      (95000, false, '95.00%'),
+      (99995, false, '<100.00%'),
+      (99999, false, '<100.00%'),
       (100000, false, '100.00%'),
     ]) {
       testWidgets('NPU row dark=$dark milli=$milli stale=$stale', (
