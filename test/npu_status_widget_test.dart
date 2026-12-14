@@ -23,7 +23,9 @@ class _Storage extends FlutterSecureStorage {
 }
 
 class _NpuApi extends RouterApi {
-  _NpuApi(this.stale) : super(Uri.parse('https://router.example.com'));
+  _NpuApi(this.milli, this.stale)
+    : super(Uri.parse('https://router.example.com'));
+  final int? milli;
   final bool stale;
   @override
   Future<void> login(String username, String password) async {}
@@ -33,21 +35,33 @@ class _NpuApi extends RouterApi {
     RouterSnapshot? previous,
   }) async => RouterSnapshot(
     fetchedAt: DateTime.now(),
-    npu: const NpuStatus(
-      present: true,
-      readable: true,
-      firmwareReady: true,
-      mcuAlive: true,
-      utilizationPercent: 12.4,
-    ),
+    npu: NpuStatus.tryParse({
+      'schema': 1,
+      'available': milli != null,
+      'unit': 'mean_core_busy_percent',
+      'coverage': 'complete',
+      'core_count': 5,
+      'percent_milli': milli,
+    }),
     npuError: stale ? 'NPU 状态读取失败' : null,
   );
 }
 
 void main() {
   for (final dark in [false, true]) {
-    for (final stale in [false, true]) {
-      testWidgets('NPU status row at narrow width dark=$dark stale=$stale', (
+    for (final (milli, stale, expected) in const <(int?, bool, String)>[
+      (null, false, '—'),
+      (12400, true, '—'),
+      (0, false, '0%'),
+      (1, false, '<0.01%'),
+      (9, false, '<0.01%'),
+      (10, false, '0.01%'),
+      (1005, false, '1.01%'),
+      (12400, false, '12.40%'),
+      (94999, false, '95.00%'),
+      (100000, false, '100.00%'),
+    ]) {
+      testWidgets('NPU row dark=$dark milli=$milli stale=$stale', (
         tester,
       ) async {
         tester.view.physicalSize = const Size(320, 844);
@@ -61,14 +75,20 @@ void main() {
             ),
             home: RouterHome(
               storage: _Storage(),
-              apiFactory: (_) => _NpuApi(stale),
+              apiFactory: (_) => _NpuApi(milli, stale),
             ),
           ),
         );
         await tester.pump();
         await tester.scrollUntilVisible(find.text('NPU 使用率'), 250);
         expect(find.text('NPU 使用率'), findsOneWidget);
-        expect(find.text('12.4%'), stale ? findsNothing : findsOneWidget);
+        final row = find
+            .ancestor(of: find.text('NPU 使用率'), matching: find.byType(Row))
+            .first;
+        expect(
+          find.descendant(of: row, matching: find.text(expected)),
+          findsOneWidget,
+        );
         expect(find.text('NPU 使用状态'), findsNothing);
         expect(find.text('已就绪 · 待验证'), findsNothing);
         expect(find.text('收发已验证'), findsNothing);
