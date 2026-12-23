@@ -72,8 +72,21 @@ void main() {
     expect(status.ready, true);
     expect(status.packetForwardingVerified, false);
   });
+  test('TOPS v4 reads five-core utilization only from a ready NPU', () {
+    final status = statusData()..['schema'] = 4;
+    final npu = status['npu'] as Map;
+    npu['utilization'] = usageData()..remove('schema');
+    expect(NpuStatus.tryParse(status)!.utilizationPercent, 12.4);
+    npu['utilization'] = usageData()..['core_count'] = 4;
+    expect(NpuStatus.tryParse(status)!.utilizationPercent, isNull);
+    npu['utilization'] = usageData();
+    npu['mcu_alive'] = false;
+    expect(NpuStatus.tryParse(status)!.utilizationPercent, isNull);
+    expect(NpuStatus.tryParse({...status, 'schema': 4.0}), isNull);
+  });
+
   test('unknown schema and non-boolean state are rejected', () {
-    expect(NpuStatus.tryParse({...statusData(), 'schema': 4}), isNull);
+    expect(NpuStatus.tryParse({...statusData(), 'schema': 5}), isNull);
     expect(NpuStatus.tryParse({'available': false}), isNull);
     expect(NpuStatus.tryParse({...statusData(), 'schema': 2})!.ready, true);
     final data = statusData();
