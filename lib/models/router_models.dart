@@ -1,5 +1,10 @@
+import 'dart:math' as math;
+
 import 'npu_status.dart';
+
 export 'npu_status.dart';
+
+part 'traffic_interval.dart';
 
 int _number(Object? value) =>
     value is num ? value.toInt() : int.tryParse('$value') ?? 0;
@@ -114,8 +119,25 @@ class HostHint {
       }).toList();
 }
 
+int? _counter(Object? value) =>
+    value is int && value >= 0 && value < 1 << 53 ? value : null;
+
+bool _hasTotals(Map<String, dynamic> data) =>
+    _counter(data['down']) != null && _counter(data['up']) != null;
+
 class TrafficApp {
-  const TrafficApp({required this.name, required this.down, required this.up});
+  const TrafficApp({
+    required this.name,
+    required this.down,
+    required this.up,
+    this.peakClients,
+    this.topClient,
+    this.topBytes,
+  });
+  // Hourly archives only retain the busiest client and count per hour.
+  final int? peakClients;
+  final String? topClient;
+  final int? topBytes;
   final String name;
   final int down;
   final int up;
@@ -123,10 +145,16 @@ class TrafficApp {
 
   factory TrafficApp.fromJson(Object? value) {
     final json = _map(value);
+    final top = json['top'];
+    final topBytes = _counter(json['top_bytes']);
+    final validTop = top is String && top.isNotEmpty && topBytes != null;
     return TrafficApp(
-      name: '${json['name'] ?? ''}',
-      down: _number(json['down']),
-      up: _number(json['up']),
+      name: json['name'] is String ? json['name'] : '',
+      down: _counter(json['down']) ?? 0,
+      up: _counter(json['up']) ?? 0,
+      peakClients: _counter(json['clients']),
+      topClient: validTop ? top : null,
+      topBytes: validTop ? topBytes : null,
     );
   }
 }
@@ -138,26 +166,48 @@ class TrafficSummary {
       final at = DateTime.tryParse('${hour['hour']}:00:00');
       return at != null && !at.isBefore(cutoff);
     }).toList();
+    final clients = <String, int>{};
+    var completeClients = hours.isNotEmpty;
+    int? routerBytes = hours.isEmpty ? null : 0;
     final apps = <String, TrafficApp>{};
     var wanDown = 0;
     var wanUp = 0;
     var attributedDown = 0;
     var attributedUp = 0;
     final completeWan =
-        hours.isNotEmpty &&
-        hours.every((h) {
-          final iface = _map(h['iface']);
-          return iface['down'] is num && iface['up'] is num;
-        });
+        hours.isNotEmpty && hours.every((h) => _hasTotals(_map(h['iface'])));
     for (final hour in hours) {
       final iface = _map(hour['iface']);
-      wanDown += _number(iface['down']);
-      wanUp += _number(iface['up']);
+      wanDown += _counter(iface['down']) ?? 0;
+      wanUp += _counter(iface['up']) ?? 0;
+      final router = _counter(hour['router']);
+      routerBytes = routerBytes == null || router == null
+          ? null
+          : routerBytes + router;
+      if (hour['clients'] is! List) completeClients = false;
+      for (final raw in _list(hour['clients'])) {
+        final client = _map(raw);
+        final ip = client['ip'];
+        final bytes = _counter(client['bytes']);
+        if (ip is! String || ip.isEmpty || bytes == null) {
+          completeClients = false;
+          continue;
+        }
+        clients[ip] = (clients[ip] ?? 0) + bytes;
+      }
       for (final raw in _list(hour['apps'])) {
         final app = TrafficApp.fromJson(raw);
-        if (app.name.isEmpty) continue;
+        if (app.name.isEmpty || app.bytes == 0) continue;
         final old = apps[app.name];
+        final best = old != null && (old.topBytes ?? -1) > (app.topBytes ?? -1)
+            ? old
+            : app;
         apps[app.name] = TrafficApp(
+          peakClients: old?.peakClients == null
+              ? app.peakClients
+              : math.max(old!.peakClients!, app.peakClients ?? 0),
+          topClient: best.topClient,
+          topBytes: best.topBytes,
           name: app.name,
           down: app.down + (old?.down ?? 0),
           up: app.up + (old?.up ?? 0),
@@ -166,6 +216,11 @@ class TrafficSummary {
         attributedUp += app.up;
       }
     }
+    final ranked = [
+      if (completeClients)
+        for (final entry in clients.entries)
+          TrafficClient(ip: entry.key, name: entry.key, bytes: entry.value),
+    ]..sort((a, b) => b.bytes.compareTo(a.bytes));
     final sorted = apps.values.toList()
       ..sort((a, b) => b.bytes.compareTo(a.bytes));
     return TrafficSummary(
@@ -177,8 +232,13 @@ class TrafficSummary {
       hasWanTotals: completeWan,
       attributedDown: attributedDown,
       attributedUp: attributedUp,
-      clientCount: 0,
-      clients: const [],
+      bucketCount: hours.length,
+      clientCount: ranked.length,
+      clients: ranked,
+      clientBytes: completeClients
+          ? clients.values.fold<int>(0, (a, b) => a + b)
+          : null,
+      routerBytes: routerBytes,
       apps: sorted,
     );
   }
@@ -194,6 +254,9 @@ class TrafficSummary {
     required this.clientCount,
     required this.clients,
     required this.apps,
+    this.clientBytes,
+    this.routerBytes,
+    this.bucketCount,
   });
 
   final DateTime? collectedAt;
@@ -207,15 +270,24 @@ class TrafficSummary {
   final int clientCount;
   final List<TrafficClient> clients;
   final List<TrafficApp> apps;
+  final int? clientBytes, routerBytes, bucketCount;
+  int? get unattributedBytes {
+    if (!hasWanTotals ||
+        attributedDown > headlineDown ||
+        attributedUp > headlineUp) {
+      return null;
+    }
+    return headlineDown + headlineUp - attributedDown - attributedUp;
+  }
 
   factory TrafficSummary.fromJson(Object? value) {
     final json = _map(value);
     final totals = _map(json['totals']);
     final iface = _map(json['iface']);
-    final hasWanTotals = iface.containsKey('down') && iface.containsKey('up');
-    final epoch = _number(json['collected_at']);
+    final hasWanTotals = _hasTotals(iface);
+    final epoch = _counter(json['collected_at']) ?? 0;
     return TrafficSummary(
-      collectedAt: epoch > 0
+      collectedAt: epoch > 0 && epoch <= 8640000000000
           ? DateTime.fromMillisecondsSinceEpoch(epoch * 1000)
           : null,
       version: '${json['version'] ?? ''}',
@@ -227,7 +299,9 @@ class TrafficSummary {
       hasWanTotals: hasWanTotals,
       attributedDown: _number(totals['down']),
       attributedUp: _number(totals['up']),
-      clientCount: _number(totals['client_count']),
+      clientCount: _counter(totals['client_count']) ?? 0,
+      clientBytes: _counter(totals['client_bytes']),
+      routerBytes: _counter(totals['router']),
       clients: _list(
         json['clients'],
       ).map(TrafficClient.fromJson).where((c) => c.ip.isNotEmpty).toList(),
@@ -244,20 +318,86 @@ class LiveRate {
     required this.downBytesPerSecond,
     required this.upBytesPerSecond,
     required this.at,
+    this.legacySource,
+    this.packetsDown,
+    this.packetsUp,
+    this.expiresAt,
+    this.monotonicMs,
   });
   final bool ready;
   final int downBytesPerSecond;
   final int upBytesPerSecond;
-  final DateTime? at;
+  final int? packetsDown, packetsUp, monotonicMs;
+  final String? legacySource;
+  final DateTime? at, expiresAt;
 
-  factory LiveRate.fromJson(Object? value) {
+  factory LiveRate.fromJson(
+    Object? value, {
+    DateTime? now,
+    Duration elapsed = Duration.zero,
+    LiveRate? previous,
+  }) {
     final json = _map(value);
-    final epoch = _number(json['at']);
+    final clock = now ?? DateTime.now();
+    final epoch = _counter(json['at']);
+    final at = epoch == null || epoch == 0 || epoch > 8640000000000
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(epoch * 1000);
+    final mono = _counter(json['monotonic_ms']);
+    final down = _counter(json['bps_down']);
+    final up = _counter(json['bps_up']);
+    final dt = json['dt'];
+    final modern = json.containsKey('age_ms');
+    final age = modern ? _counter(json['age_ms']) : null;
+    final device = json['device'];
+    final source = json['source'];
+    final legacySource = !modern && const {'nft', 'conntrack'}.contains(source)
+        ? source as String
+        : null;
+    // Subtract the whole round trip, including waiting for sibling RPCs.
+    DateTime? deadline;
+    if (modern) {
+      if (age != null &&
+          age < 5000 &&
+          mono != null &&
+          json['source'] == 'iface' &&
+          device is String &&
+          RegExp(r'^[a-zA-Z0-9_.:@-]{1,64}$').hasMatch(device) &&
+          dt is num &&
+          dt > 0 &&
+          dt <= 2.5) {
+        deadline = clock.add(Duration(milliseconds: 5000 - age) - elapsed);
+      }
+    } else if (at != null &&
+        !at.isAfter(clock.add(const Duration(seconds: 2))) &&
+        (source == null || source == 'iface' || legacySource != null)) {
+      deadline = (at.isAfter(clock) ? clock : at).add(
+        const Duration(seconds: 5),
+      );
+    }
+    final old = previous?.expiresAt;
+    if (deadline != null &&
+        old != null &&
+        old.isBefore(deadline) &&
+        (mono == null ? previous!.at == at : previous!.monotonicMs == mono)) {
+      deadline = old;
+    }
     return LiveRate(
-      ready: json['ready'] == true || json['ready'] == 1,
-      downBytesPerSecond: _number(json['bps_down']),
-      upBytesPerSecond: _number(json['bps_up']),
-      at: epoch > 0 ? DateTime.fromMillisecondsSinceEpoch(epoch * 1000) : null,
+      ready:
+          (json['ready'] == true || json['ready'] == 1) &&
+          at != null &&
+          down != null &&
+          up != null &&
+          deadline != null &&
+          deadline.isAfter(clock),
+      downBytesPerSecond: down ?? 0,
+      upBytesPerSecond: up ?? 0,
+      legacySource: legacySource,
+      packetsDown: _counter(json['pps_down']),
+      packetsUp: _counter(json['pps_up']),
+      at: at,
+      expiresAt: deadline,
+      monotonicMs: mono,
     );
   }
 }
@@ -274,37 +414,65 @@ class TrafficPoint {
 }
 
 class TrafficSeries {
-  const TrafficSeries({required this.interval, required this.points});
+  const TrafficSeries({
+    required this.interval,
+    required this.points,
+    this.samplePeak,
+  });
+  // One-second bytes/s, unlike the integrated bytes in the first three fields.
+  final int? samplePeak;
   final int interval;
   final List<TrafficPoint> points;
 
-  /// Highest per-second rate in the series, across both directions; 0 when the
-  /// series is empty. Used for the 峰值 figure on the traffic screen.
-  double get peakBytesPerSecond => points.fold<double>(0, (max, point) {
-    final pointMax = point.downBytesPerSecond > point.upBytesPerSecond
-        ? point.downBytesPerSecond
-        : point.upBytesPerSecond;
-    return pointMax > max ? pointMax : max;
-  });
+  /// Use interval averages only if there are no one-second samples.
+  double get peakBytesPerSecond =>
+      samplePeak?.toDouble() ??
+      points.fold<double>(0, (max, point) {
+        final pointMax = point.downBytesPerSecond > point.upBytesPerSecond
+            ? point.downBytesPerSecond
+            : point.upBytesPerSecond;
+        return pointMax > max ? pointMax : max;
+      });
 
   factory TrafficSeries.fromJson(Object? value) {
     final json = _map(value);
-    final interval = _number(json['interval']);
+    final interval = _counter(json['interval']) ?? 0;
     final safeInterval = interval > 0 ? interval : 1;
     final points = <TrafficPoint>[];
+    int? peak;
     for (final raw in _list(json['points'])) {
       if (raw is! List || raw.length < 3) continue;
-      final epoch = _number(raw[0]);
-      if (epoch <= 0) continue;
+      final epoch = _counter(raw[0]);
+      final down = _counter(raw[1]);
+      final up = _counter(raw[2]);
+      if (epoch == null ||
+          epoch == 0 ||
+          epoch > 8640000000000 ||
+          down == null ||
+          up == null ||
+          interval <= 0) {
+        continue;
+      }
+      if (raw.length >= 6 && (_counter(raw[5]) ?? 0) > 0) {
+        final pk = _counter(raw[3]);
+        final pu = _counter(raw[4]);
+        if (pk != null && pu != null) {
+          peak = math.max(peak ?? 0, math.max(pk, pu));
+        }
+      }
       points.add(
         TrafficPoint(
           at: DateTime.fromMillisecondsSinceEpoch(epoch * 1000),
-          downBytesPerSecond: _number(raw[1]) / safeInterval,
-          upBytesPerSecond: _number(raw[2]) / safeInterval,
+          downBytesPerSecond: down / safeInterval,
+          upBytesPerSecond: up / safeInterval,
         ),
       );
     }
-    return TrafficSeries(interval: safeInterval, points: points);
+    return TrafficSeries(
+      interval: safeInterval,
+      points: points,
+      samplePeak: peak,
+    );
   }
 }
 
@@ -630,6 +798,7 @@ class RouterSnapshot {
     required this.fetchedAt,
     this.summary,
     this.trafficWindow,
+    this.trafficInterval,
     this.windowError,
     this.live,
     this.series,
@@ -668,6 +837,7 @@ class RouterSnapshot {
   final DateTime fetchedAt;
   final TrafficSummary? summary;
   final TrafficSummary? trafficWindow;
+  final TrafficInterval? trafficInterval;
   final String? windowError;
   final LiveRate? live;
   final TrafficSeries? series;

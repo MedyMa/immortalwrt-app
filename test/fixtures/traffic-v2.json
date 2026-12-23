@@ -1,0 +1,135 @@
+{
+  "live": {
+    "at": 1800000000,
+    "monotonic_ms": 11000,
+    "ready": 1,
+    "bps_down": 2048,
+    "bps_up": 512,
+    "pps_down": 10,
+    "pps_up": 2,
+    "dt": 1.0,
+    "source": "iface",
+    "device": "wan0",
+    "peak_bps_down": 2048,
+    "peak_bps_up": 512,
+    "average_bps_down": 2048,
+    "average_bps_up": 512,
+    "age_ms": 100
+  },
+  "series": {
+    "range": "24h",
+    "interval": 60,
+    "points": [
+      [
+        1800000000,
+        6000,
+        60,
+        2048,
+        512,
+        1
+      ]
+    ]
+  },
+  "hours": {
+    "hours": [
+      {
+        "hour": "2026-10-02T12",
+        "apps": [
+          {
+            "name": "GitHub",
+            "down": 70,
+            "up": 10,
+            "top": "192.0.2.1",
+            "top_bytes": 80,
+            "clients": 1
+          }
+        ],
+        "clients": [
+          {
+            "ip": "192.0.2.1",
+            "bytes": 101
+          }
+        ],
+        "router": 92,
+        "iface": {
+          "down": 150,
+          "up": 50
+        }
+      },
+      {
+        "hour": "2026-10-02T13",
+        "apps": [
+          {
+            "name": "GitHub",
+            "down": 50,
+            "up": 25,
+            "top": "192.0.2.2",
+            "top_bytes": 45,
+            "clients": 2
+          }
+        ],
+        "clients": [
+          {
+            "ip": "192.0.2.1",
+            "bytes": 22
+          },
+          {
+            "ip": "192.0.2.2",
+            "bytes": 45
+          }
+        ],
+        "router": 57,
+        "iface": {
+          "down": 70,
+          "up": 30
+        }
+      }
+    ]
+  },
+  "interval": {
+    "schema": 1,
+    "id": "0123456789abcdef01234567",
+    "source": "conntrack",
+    "mode": "auto",
+    "dpi_catalogue": {},
+    "start": 100,
+    "end": 110,
+    "interval_ms": 10000,
+    "sample_mono_ms": 110000,
+    "expires": 170,
+    "rows": [
+      {
+        "mac": "02:00:00:00:00:01",
+        "device": "Laptop",
+        "wifi": true,
+        "application": "GitHub",
+        "site": "github.com",
+        "dpi_id": null,
+        "dpi_match": null,
+        "protocol": "TCP",
+        "evidence": "local",
+        "up": 100,
+        "down": 300
+      },
+      {
+        "mac": null,
+        "device": null,
+        "wifi": null,
+        "application": null,
+        "site": null,
+        "dpi_id": null,
+        "dpi_match": null,
+        "protocol": "TCP",
+        "evidence": "unconfirmed",
+        "up": 2,
+        "down": 4
+      }
+    ],
+    "coverage": "observed",
+    "up": 102,
+    "down": 304,
+    "ppe": {
+      "coverage": "unavailable"
+    }
+  }
+}

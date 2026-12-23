@@ -1,0 +1,52 @@
+{
+  "wan": {
+    "at": 1800000000,
+    "bps_down": 2048,
+    "bps_up": 512,
+    "source": "iface",
+    "ready": 1,
+    "dt": 1
+  },
+  "hours": {
+    "hours": [
+      {
+        "hour": "2026-10-02T12",
+        "apps": [
+          {
+            "name": "GitHub",
+            "down": 70,
+            "up": 10,
+            "top": "192.0.2.1",
+            "top_bytes": 80,
+            "clients": 1
+          }
+        ],
+        "clients": [
+          {
+            "ip": "192.0.2.1",
+            "bytes": 101
+          }
+        ],
+        "router": 92,
+        "iface": {
+          "down": 150,
+          "up": 50
+        }
+      }
+    ]
+  },
+  "series": {
+    "range": "24h",
+    "interval": 60,
+    "points": [
+      [
+        1800000000,
+        6000,
+        60,
+        0,
+        0,
+        0
+      ]
+    ]
+  }
+}

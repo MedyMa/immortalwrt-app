@@ -1,7 +1,12 @@
 part of '../main.dart';
 
 class _DeviceDetailSheet extends StatefulWidget {
-  const _DeviceDetailSheet({required this.row, required this.identity});
+  const _DeviceDetailSheet({
+    required this.row,
+    required this.identity,
+    required this.updates,
+  });
+  final ValueListenable<RouterSnapshot?> updates;
   final _DeviceRow row;
   final DeviceIdentity identity;
 
@@ -139,6 +144,23 @@ class _DeviceDetailSheetState extends State<_DeviceDetailSheet> {
                   ),
                 ),
                 const SizedBox(height: 18),
+                ValueListenableBuilder<RouterSnapshot?>(
+                  valueListenable: widget.updates,
+                  builder: (context, current, _) {
+                    final scan = current?.trafficInterval;
+                    final rows = scan?.forDevice(row.macAddresses) ?? const [];
+                    if (scan == null || rows.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    return _Until(
+                      expires: scan.expires,
+                      builder: (context, valid) {
+                        if (!valid) return const SizedBox.shrink();
+                        return _ClientActivityList(scan: scan, rows: rows);
+                      },
+                    );
+                  },
+                ),
                 for (final address in row.addresses) ...[
                   _DeviceDetailLine(
                     label: address.contains(':') ? 'IPv6 地址' : 'IPv4 地址',
@@ -239,7 +261,10 @@ class _DeviceDetailLine extends StatelessWidget {
             : Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SizedBox(width: 84, child: title),
+                  if (copyValue)
+                    SizedBox(width: 84, child: title)
+                  else
+                    Expanded(child: title),
                   Expanded(child: content),
                   if (copyValue) copy,
                 ],
@@ -247,4 +272,49 @@ class _DeviceDetailLine extends StatelessWidget {
       },
     ),
   );
+}
+
+class _ClientActivityList extends StatelessWidget {
+  const _ClientActivityList({required this.scan, required this.rows});
+  final TrafficInterval scan;
+  final List<ClientActivity> rows;
+
+  @override
+  Widget build(BuildContext context) {
+    final time = scan.end.toIso8601String().substring(11, 19);
+    final seconds = (scan.duration.inMilliseconds / 1000).toStringAsFixed(1);
+    final down = rows.fold<int>(0, (sum, r) => sum + r.down);
+    final up = rows.fold<int>(0, (sum, r) => sum + r.up);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('最近一次采样', style: _titleStyle(context)),
+        const SizedBox(height: 4),
+        Text(
+          '$time · $seconds 秒${scan.limited ? ' · 部分流量' : ''}',
+          style: _bodyStyle(context),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '↓ ${formatRate(down * 1000 / scan.duration.inMilliseconds)}   ↑ ${formatRate(up * 1000 / scan.duration.inMilliseconds)}',
+          style: _bodyStyle(context),
+        ),
+        for (final row in rows) ...[
+          _DeviceDetailLine(
+            label: [
+              row.application ?? row.site ?? '未识别',
+              if (row.application != null &&
+                  row.site != null &&
+                  row.application != row.site)
+                row.site!,
+              if (row.protocol != null) '协议 ${row.protocol}',
+            ].join('\n'),
+            value: '↓ ${formatBytes(row.down)}\n↑ ${formatBytes(row.up)}',
+          ),
+          const _Hairline(),
+        ],
+        const SizedBox(height: 10),
+      ],
+    );
+  }
 }

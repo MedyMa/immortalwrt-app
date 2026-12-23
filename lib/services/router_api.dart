@@ -268,6 +268,7 @@ class RouterApi {
       throw const RouterSessionExpiredException();
     }
     const summary = _ReadSpec('summary', 'luci.traffic', 'getSummary');
+    const interval = _ReadSpec('interval', 'luci.traffic', 'getWindow');
     const live = _ReadSpec('live', 'luci.traffic', 'getLive');
     const series = _ReadSpec('series', 'luci.traffic', 'getSeries', {
       'range': '24h',
@@ -312,7 +313,7 @@ class RouterApi {
         ppe,
         if (readNpu) npu,
       ],
-      RouterSection.devices => [summary, devices, hints, interfaces],
+      RouterSection.devices => [summary, devices, hints, interfaces, interval],
       RouterSection.wifi => [wifi, if (readHistory) wifiHistory],
       RouterSection.traffic => [window, series],
       RouterSection.live => [live],
@@ -356,6 +357,7 @@ class RouterApi {
       }
     }
 
+    final elapsed = Stopwatch()..start();
     final results = await Future.wait(specs.map(safe));
     final byKey = {for (final item in results) item.key: item};
     final successes = results.where((item) => item.data != null).length;
@@ -435,7 +437,19 @@ class RouterApi {
           ? previous?.trafficWindow
           : TrafficSummary.fromHourly(data('window')),
       windowError: error('window'),
-      live: liveData == null ? previous?.live : LiveRate.fromJson(liveData),
+      // Replace the interval, including on ACL denial or missing methods.
+      // Repeated scan IDs never add to a counter.
+      trafficInterval: section == RouterSection.devices
+          ? TrafficInterval.tryParse(data('interval'), now: _clock())
+          : null,
+      live: liveData == null
+          ? previous?.live
+          : LiveRate.fromJson(
+              liveData,
+              now: _clock(),
+              elapsed: elapsed.elapsed,
+              previous: previous?.live,
+            ),
       series: seriesData == null
           ? previous?.series
           : TrafficSeries.fromJson(seriesData),

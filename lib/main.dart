@@ -733,7 +733,11 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                     error: _error,
                                     onOpen: _selectTab,
                                   ),
-                                if (_tab == 1) _Devices(snapshot: snapshot),
+                                if (_tab == 1)
+                                  _Devices(
+                                    snapshot: snapshot,
+                                    updates: _liveSnapshot,
+                                  ),
                                 if (_tab == 2) _Wifi(snapshot: snapshot),
                                 if (_tab == 3)
                                   _Traffic(snapshot: snapshot, endpoint: _url),
