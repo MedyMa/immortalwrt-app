@@ -419,6 +419,7 @@ class RenderTests(unittest.TestCase):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     render.render(Path(directory) / "out")
             ready.assert_not_called()
+            self.assertEqual(sum(simctl_action(c) == 'launch' for c in calls), 2)
             self.assertFalse(any(simctl_action(c) == "io" for c in calls))
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
@@ -481,19 +482,32 @@ class RenderTests(unittest.TestCase):
                 render.render(Path(directory) / "out")
             self.assertEqual(timeouts, [120])
 
-    def test_first_launch_can_warm_engine_but_later_launches_stay_short(self):
+    def test_third_launch_retry_replaces_stale_reply_within_the_same_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
-            timeouts = []
-            def cold_launch(args, **kwargs):
+            launches = []
+            marker = Path(directory) / "container/Documents/ios-preview-ready.json"
+
+            def slow_launch(args, **kwargs):
                 if simctl_action(args) == "launch":
-                    timeouts.append(kwargs["timeout"])
-                    if len(timeouts) == 1 and timeouts[-1] < 45:
-                        raise subprocess.TimeoutExpired(args, timeouts[-1])
+                    launches.append(kwargs)
+                    if len(launches) == 3:
+                        fake(args, **kwargs)  # App replied despite the client timeout.
+                        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                    if len(launches) == 4:
+                        self.assertFalse(marker.exists())
                 return fake(args, **kwargs)
-            with patch.object(render, "run", side_effect=cold_launch):
+
+            with patch.object(render, "run", side_effect=slow_launch):
                 render.render(Path(directory) / "out")
-            self.assertEqual(timeouts, [60] + [20] * 13)
+            self.assertEqual(len(launches), 15)
+            self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 14)
+            self.assertEqual(launches[2]["deadline"], launches[3]["deadline"])
+            self.assertEqual(launches[2]["timeout"], 60)
+            first, retry = (entry["env"] for entry in launches[2:4])
+            self.assertNotEqual(first["SIMCTL_CHILD_IOS_PREVIEW_NONCE"], retry["SIMCTL_CHILD_IOS_PREVIEW_NONCE"])
+            for key in ("SIMCTL_CHILD_IOS_PREVIEW_TAB", "SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE"):
+                self.assertEqual(first[key], retry[key])
 
     def test_persistent_install_timeout_stops_before_capture(self):
         with tempfile.TemporaryDirectory() as directory:

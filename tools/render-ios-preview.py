@@ -11,7 +11,7 @@ import zlib
 
 BUNDLE = "com.medyma.immortalwrtApp"
 RENDER_SECONDS = 540
-PAGE_SECONDS = 60
+PAGE_SECONDS = 120
 SESSION_NAME = ".ios-preview-device.json"
 
 
@@ -239,6 +239,27 @@ def prepare_device(session=Path(SESSION_NAME)):
             session.unlink(missing_ok=True)
 
 
+def launch_page(device, marker, tab, appearance, deadline):
+    """Retry one stalled simctl launch without accepting the old process's reply."""
+    for attempt in range(2):
+        expected = dict(nonce=uuid.uuid4().hex, tab=tab, appearance=appearance)
+        marker.unlink(missing_ok=True)
+        env = dict(os.environ, SIMCTL_CHILD_IOS_PREVIEW_TAB=str(tab),
+                   SIMCTL_CHILD_IOS_PREVIEW_NONCE=expected["nonce"],
+                   SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE=appearance)
+        print(f"Launching {appearance} page {tab}, attempt {attempt + 1}", flush=True)
+        try:
+            run(["xcrun", "simctl", "launch", "--terminate-running-process", device, BUNDLE],
+                timeout=60, deadline=deadline, env=env)
+        except subprocess.TimeoutExpired:
+            if attempt or time.monotonic() >= deadline:
+                raise
+            print("simctl launch timed out, retrying with a fresh page nonce", flush=True)
+            continue
+        wait_ready(marker, expected, deadline)
+        return
+
+
 def render(out=Path("ios-native-pages")):
     deadline = time.monotonic() + RENDER_SECONDS
     session = out.parent / SESSION_NAME
@@ -260,17 +281,9 @@ def render(out=Path("ios-native-pages")):
         for appearance in ("light", "dark"):
             run(["xcrun", "simctl", "ui", device, "appearance", appearance], deadline=deadline)
             for tab in range(7):
-                expected = dict(nonce=uuid.uuid4().hex, tab=tab, appearance=appearance)
-                marker.unlink(missing_ok=True)
-                env = dict(os.environ, SIMCTL_CHILD_IOS_PREVIEW_TAB=str(tab),
-                           SIMCTL_CHILD_IOS_PREVIEW_NONCE=expected["nonce"],
-                           SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE=appearance)
                 cold_start = appearance == "light" and tab == 0
-                page_deadline = min(deadline, time.monotonic() + (120 if cold_start else PAGE_SECONDS))
-                # A launch timeout is a failure: it never grants permission to capture.
-                run(["xcrun", "simctl", "launch", "--terminate-running-process", device, BUNDLE],
-                    timeout=60 if cold_start else 20, deadline=page_deadline, env=env)
-                wait_ready(marker, expected, page_deadline)
+                page_deadline = min(deadline, time.monotonic() + PAGE_SECONDS)
+                launch_page(device, marker, tab, appearance, page_deadline)
                 pending = out / f"pending-{appearance}-{tab}.png"
                 try:
                     run(["xcrun", "simctl", "io", device, "screenshot", str(pending)],
