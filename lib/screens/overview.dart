@@ -243,7 +243,7 @@ class _OverviewConnection extends StatelessWidget {
               : '',
           showTopology: !offline && !stale && !missing,
           onOpenDevices: () => onOpen(1),
-          live: offline || snapshot.liveUnavailable ? null : snapshot.live,
+          live: snapshot.live,
         ),
       ],
     );
@@ -515,7 +515,9 @@ class _Hero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final rate = live;
-
+    final ready = rate != null && rate.ready;
+    final downText = ready ? formatRate(rate.downBytesPerSecond) : '—';
+    final upText = ready ? formatRate(rate.upBytesPerSecond) : '—';
     return _Card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -562,42 +564,26 @@ class _Hero extends StatelessWidget {
             ),
           ],
           const SizedBox(height: 20),
-          _Until(
-            expires: rate?.expiresAt,
-            builder: (context, fresh) {
-              final ready = fresh && rate != null && rate.ready;
-              final pps = rate?.packetsDown != null || rate?.packetsUp != null;
-              String? packets(int? value) {
-                if (pps) return ready && value != null ? '$value PPS' : '—';
-                if (!ready || rate.legacySource == null) return null;
-                return rate.legacySource == 'nft' ? 'nftables 估算' : '连接跟踪估算';
-              }
-
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: _Metric(
-                      label: '实时下载',
-                      value: ready ? formatRate(rate.downBytesPerSecond) : '—',
-                      caption: packets(rate?.packetsDown),
-                      icon: Icons.south_rounded,
-                      color: _blue,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _Metric(
-                      label: '实时上传',
-                      value: ready ? formatRate(rate.upBytesPerSecond) : '—',
-                      caption: packets(rate?.packetsUp),
-                      icon: Icons.north_rounded,
-                      color: _violet,
-                    ),
-                  ),
-                ],
-              );
-            },
+          Row(
+            children: [
+              Expanded(
+                child: _Metric(
+                  label: '实时下载',
+                  value: downText,
+                  icon: Icons.south_rounded,
+                  color: _blue,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _Metric(
+                  label: '实时上传',
+                  value: upText,
+                  icon: Icons.north_rounded,
+                  color: _violet,
+                ),
+              ),
+            ],
           ),
         ],
       ),

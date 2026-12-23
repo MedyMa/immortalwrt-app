@@ -4,8 +4,6 @@ import 'npu_status.dart';
 
 export 'npu_status.dart';
 
-part 'traffic_interval.dart';
-
 int _number(Object? value) =>
     value is num ? value.toInt() : int.tryParse('$value') ?? 0;
 
@@ -161,10 +159,13 @@ class TrafficApp {
 
 class TrafficSummary {
   factory TrafficSummary.fromHourly(Object? value, {DateTime? now}) {
-    final cutoff = (now ?? DateTime.now()).subtract(const Duration(hours: 24));
+    final end = now ?? DateTime.now();
+    final cutoff = end.subtract(const Duration(hours: 24));
+    // A completed hour and the current partial hour may share a label.
+    // The router reports separate increments, so keep both.
     final hours = _list(_map(value)['hours']).map(_map).where((hour) {
       final at = DateTime.tryParse('${hour['hour']}:00:00');
-      return at != null && !at.isBefore(cutoff);
+      return at != null && !at.isBefore(cutoff) && !at.isAfter(end);
     }).toList();
     final clients = <String, int>{};
     var completeClients = hours.isNotEmpty;
@@ -224,7 +225,7 @@ class TrafficSummary {
     final sorted = apps.values.toList()
       ..sort((a, b) => b.bytes.compareTo(a.bytes));
     return TrafficSummary(
-      collectedAt: now ?? DateTime.now(),
+      collectedAt: end,
       version: '',
       headlineDown: completeWan ? wanDown : attributedDown,
       headlineUp: completeWan ? wanUp : attributedUp,
@@ -318,86 +319,27 @@ class LiveRate {
     required this.downBytesPerSecond,
     required this.upBytesPerSecond,
     required this.at,
-    this.legacySource,
-    this.packetsDown,
-    this.packetsUp,
-    this.expiresAt,
-    this.monotonicMs,
   });
   final bool ready;
   final int downBytesPerSecond;
   final int upBytesPerSecond;
-  final int? packetsDown, packetsUp, monotonicMs;
-  final String? legacySource;
-  final DateTime? at, expiresAt;
+  final DateTime? at;
 
-  factory LiveRate.fromJson(
-    Object? value, {
-    DateTime? now,
-    Duration elapsed = Duration.zero,
-    LiveRate? previous,
-  }) {
+  factory LiveRate.fromJson(Object? value) {
     final json = _map(value);
-    final clock = now ?? DateTime.now();
     final epoch = _counter(json['at']);
-    final at = epoch == null || epoch == 0 || epoch > 8640000000000
-        ? null
-        : DateTime.fromMillisecondsSinceEpoch(epoch * 1000);
-    final mono = _counter(json['monotonic_ms']);
     final down = _counter(json['bps_down']);
     final up = _counter(json['bps_up']);
-    final dt = json['dt'];
-    final modern = json.containsKey('age_ms');
-    final age = modern ? _counter(json['age_ms']) : null;
-    final device = json['device'];
-    final source = json['source'];
-    final legacySource = !modern && const {'nft', 'conntrack'}.contains(source)
-        ? source as String
-        : null;
-    // Subtract the whole round trip, including waiting for sibling RPCs.
-    DateTime? deadline;
-    if (modern) {
-      if (age != null &&
-          age < 5000 &&
-          mono != null &&
-          json['source'] == 'iface' &&
-          device is String &&
-          RegExp(r'^[a-zA-Z0-9_.:@-]{1,64}$').hasMatch(device) &&
-          dt is num &&
-          dt > 0 &&
-          dt <= 2.5) {
-        deadline = clock.add(Duration(milliseconds: 5000 - age) - elapsed);
-      }
-    } else if (at != null &&
-        !at.isAfter(clock.add(const Duration(seconds: 2))) &&
-        (source == null || source == 'iface' || legacySource != null)) {
-      deadline = (at.isAfter(clock) ? clock : at).add(
-        const Duration(seconds: 5),
-      );
-    }
-    final old = previous?.expiresAt;
-    if (deadline != null &&
-        old != null &&
-        old.isBefore(deadline) &&
-        (mono == null ? previous!.at == at : previous!.monotonicMs == mono)) {
-      deadline = old;
-    }
     return LiveRate(
       ready:
           (json['ready'] == true || json['ready'] == 1) &&
-          at != null &&
           down != null &&
-          up != null &&
-          deadline != null &&
-          deadline.isAfter(clock),
+          up != null,
       downBytesPerSecond: down ?? 0,
       upBytesPerSecond: up ?? 0,
-      legacySource: legacySource,
-      packetsDown: _counter(json['pps_down']),
-      packetsUp: _counter(json['pps_up']),
-      at: at,
-      expiresAt: deadline,
-      monotonicMs: mono,
+      at: epoch != null && epoch > 0 && epoch <= 8640000000000
+          ? DateTime.fromMillisecondsSinceEpoch(epoch * 1000)
+          : null,
     );
   }
 }
@@ -424,18 +366,21 @@ class TrafficSeries {
   final int interval;
   final List<TrafficPoint> points;
 
-  /// Use interval averages only if there are no one-second samples.
-  double get peakBytesPerSecond =>
-      samplePeak?.toDouble() ??
-      points.fold<double>(0, (max, point) {
-        final pointMax = point.downBytesPerSecond > point.upBytesPerSecond
-            ? point.downBytesPerSecond
-            : point.upBytesPerSecond;
-        return pointMax > max ? pointMax : max;
-      });
+  /// Match LuCI when one-second samples cover only part of the chart.
+  double get peakBytesPerSecond => points.fold<double>(
+    samplePeak?.toDouble() ?? 0,
+    (peak, point) => math.max(
+      peak,
+      math.max(point.downBytesPerSecond, point.upBytesPerSecond),
+    ),
+  );
 
-  factory TrafficSeries.fromJson(Object? value) {
+  factory TrafficSeries.fromJson(Object? value, {DateTime? now}) {
     final json = _map(value);
+    // getSeries returns the last 1440 minute buckets even across downtime.
+    final end = now != null && json['range'] == '24h'
+        ? now.millisecondsSinceEpoch ~/ 1000
+        : null;
     final interval = _counter(json['interval']) ?? 0;
     final safeInterval = interval > 0 ? interval : 1;
     final points = <TrafficPoint>[];
@@ -448,6 +393,7 @@ class TrafficSeries {
       if (epoch == null ||
           epoch == 0 ||
           epoch > 8640000000000 ||
+          (end != null && (epoch > end || epoch + interval <= end - 86400)) ||
           down == null ||
           up == null ||
           interval <= 0) {
@@ -798,7 +744,6 @@ class RouterSnapshot {
     required this.fetchedAt,
     this.summary,
     this.trafficWindow,
-    this.trafficInterval,
     this.windowError,
     this.live,
     this.series,
@@ -837,7 +782,6 @@ class RouterSnapshot {
   final DateTime fetchedAt;
   final TrafficSummary? summary;
   final TrafficSummary? trafficWindow;
-  final TrafficInterval? trafficInterval;
   final String? windowError;
   final LiveRate? live;
   final TrafficSeries? series;

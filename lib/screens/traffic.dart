@@ -42,8 +42,7 @@ class _TrafficState extends State<_Traffic> {
 
   @override
   Widget build(BuildContext context) {
-    final history = widget.snapshot.trafficWindow;
-    final summary = history?.bucketCount == 0 ? null : history;
+    final summary = widget.snapshot.trafficWindow;
     final series = widget.snapshot.series;
     final points = series?.points ?? const <TrafficPoint>[];
     final double? peak = points.isEmpty ? null : series?.peakBytesPerSecond;
@@ -78,7 +77,7 @@ class _TrafficState extends State<_Traffic> {
               const SizedBox(height: 6),
               Text(
                 summary == null
-                    ? '暂无最近 24 小时的采集数据'
+                    ? '未获取到 Traffic App 采集数据'
                     : '来源 ${summary.headlineSource}',
                 style: _bodyStyle(context),
               ),
@@ -133,27 +132,24 @@ class _TrafficState extends State<_Traffic> {
               ),
               _TrafficChart(series: series),
               const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: Wrap(
-                  spacing: 12,
-                  runSpacing: 6,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    const _Legend(),
-                    Text(
-                      peak == null
-                          ? '峰值 —'
-                          : '${series?.samplePeak != null ? "1 秒峰值" : "最高区间均速"} ${formatRate(peak)}',
+              Row(
+                children: [
+                  const _Legend(),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '峰值 ${peak == null ? '—' : formatRate(peak)}',
+                      textAlign: TextAlign.end,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
                         color: _mutedOf(context),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -171,10 +167,6 @@ class _TrafficState extends State<_Traffic> {
             '流量曲线暂不可用：${widget.snapshot.seriesError}',
             Icons.info_outline_rounded,
           ),
-        ],
-        if (summary != null && summary.bucketCount != null) ...[
-          const SizedBox(height: 12),
-          _TrafficBreakdown(summary: summary),
         ],
         const SizedBox(height: 20),
         _SectionHeader(title: '应用与站点', trail: attributedText),
@@ -203,63 +195,6 @@ class _TrafficState extends State<_Traffic> {
   }
 }
 
-class _TrafficBreakdown extends StatelessWidget {
-  const _TrafficBreakdown({required this.summary});
-  final TrafficSummary summary;
-
-  @override
-  Widget build(BuildContext context) {
-    final s = summary;
-    final top = s.clients.firstOrNull;
-    final rows = <(String, String)>[
-      ('已归属', formatBytes(s.attributedDown + s.attributedUp)),
-      if (s.unattributedBytes case final bytes?) ('未归属', formatBytes(bytes)),
-      if (s.clientBytes case final bytes?) ('客户端合计', formatBytes(bytes)),
-      if (s.routerBytes case final bytes?) ('路由器与隧道', formatBytes(bytes)),
-      if (top != null && (s.clientBytes ?? 0) > 0)
-        ('用量最高的 IP', '${top.ip} · ${formatBytes(top.bytes)}'),
-    ];
-    return _Card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _SectionHeader(
-            title: '流量明细',
-            trail: s.clientCount > 0 ? '${s.clientCount} 个 IP' : null,
-          ),
-          for (final row in rows)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(child: Text(row.$1, style: _bodyStyle(context))),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 2,
-                    child: Text(
-                      row.$2,
-                      textAlign: TextAlign.end,
-                      style: TextStyle(
-                        color: _inkOf(context),
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          if (s.clientBytes != null || s.routerBytes != null) ...[
-            const SizedBox(height: 8),
-            Text('客户端与隧道单独统计，流量可能重叠。', style: _bodyStyle(context)),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
 class _AppTile extends StatelessWidget {
   const _AppTile({required this.app, this.icons = const []});
 
@@ -267,64 +202,41 @@ class _AppTile extends StatelessWidget {
   final List<Uri> icons;
 
   @override
-  Widget build(BuildContext context) {
-    final detail = [
-      if (app.peakClients != null) '单小时最多 ${app.peakClients} 个客户端',
-      if (app.topClient != null) '单小时用量最高 ${app.topClient}',
-    ];
-    final note = TextStyle(fontSize: 11.5, color: _mutedOf(context));
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      child: Row(
-        children: [
-          TrafficIcon(name: app.name, alternatives: icons),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 2,
-                      child: Text(
-                        app.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: _inkOf(context),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        formatBytes(app.bytes),
-                        textAlign: TextAlign.end,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: _inkOf(context),
-                        ),
-                      ),
-                    ),
-                  ],
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 10),
+    child: Row(
+      children: [
+        TrafficIcon(name: app.name, alternatives: icons),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                app.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: _inkOf(context),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  '↓ ${formatBytes(app.down)}   ↑ ${formatBytes(app.up)}',
-                  style: note,
-                ),
-                if (detail.isNotEmpty) Text(detail.join(' · '), style: note),
-              ],
-            ),
+              ),
+            ],
           ),
-        ],
-      ),
-    );
-  }
+        ),
+        const SizedBox(width: 10),
+        Text(
+          formatBytes(app.bytes),
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w600,
+            color: _inkOf(context),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class _SeriesPainter extends CustomPainter {

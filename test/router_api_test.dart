@@ -455,13 +455,12 @@ void main() {
       methods,
       containsAll([
         'luci.traffic.getSummary',
-        'luci.traffic.getWindow',
         'luci-rpc.getDHCPLeases',
         'luci-rpc.getHostHints',
         'network.interface.dump',
       ]),
     );
-    expect(methods, hasLength(5));
+    expect(methods, hasLength(4));
   });
 
   test('expired session is distinguishable from missing method', () async {

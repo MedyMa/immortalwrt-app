@@ -85,51 +85,5 @@
         }
       }
     ]
-  },
-  "interval": {
-    "schema": 1,
-    "id": "0123456789abcdef01234567",
-    "source": "conntrack",
-    "mode": "auto",
-    "dpi_catalogue": {},
-    "start": 100,
-    "end": 110,
-    "interval_ms": 10000,
-    "sample_mono_ms": 110000,
-    "expires": 170,
-    "rows": [
-      {
-        "mac": "02:00:00:00:00:01",
-        "device": "Laptop",
-        "wifi": true,
-        "application": "GitHub",
-        "site": "github.com",
-        "dpi_id": null,
-        "dpi_match": null,
-        "protocol": "TCP",
-        "evidence": "local",
-        "up": 100,
-        "down": 300
-      },
-      {
-        "mac": null,
-        "device": null,
-        "wifi": null,
-        "application": null,
-        "site": null,
-        "dpi_id": null,
-        "dpi_match": null,
-        "protocol": "TCP",
-        "evidence": "unconfirmed",
-        "up": 2,
-        "down": 4
-      }
-    ],
-    "coverage": "observed",
-    "up": 102,
-    "down": 304,
-    "ppe": {
-      "coverage": "unavailable"
-    }
   }
 }

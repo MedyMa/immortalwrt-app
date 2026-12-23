@@ -549,7 +549,6 @@ class _Legend extends StatelessWidget {
       color: _mutedOf(context),
     );
     return Row(
-      mainAxisSize: MainAxisSize.min,
       children: [
         const Icon(Icons.circle, size: 10, color: _blue),
         const SizedBox(width: 6),
@@ -670,51 +669,4 @@ class _EmptyConnection extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Expire a reading even when the next network request is still in flight.
-class _Until extends StatefulWidget {
-  const _Until({required this.expires, required this.builder});
-  final DateTime? expires;
-  final Widget Function(BuildContext, bool) builder;
-  @override
-  State<_Until> createState() => _UntilState();
-}
-
-class _UntilState extends State<_Until> {
-  Timer? _timer;
-  bool _expired = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _schedule();
-  }
-
-  @override
-  void didUpdateWidget(_Until oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.expires != widget.expires) _schedule();
-  }
-
-  void _schedule() {
-    _timer?.cancel();
-    final remaining = widget.expires?.difference(DateTime.now());
-    _expired = remaining != null && remaining <= Duration.zero;
-    if (remaining != null && !_expired) {
-      _timer = Timer(remaining, () => setState(() => _expired = true));
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.builder(
-    context,
-    !_expired && widget.expires?.isAfter(DateTime.now()) != false,
-  );
 }

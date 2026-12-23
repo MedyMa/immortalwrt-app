@@ -140,4 +140,62 @@ void main() {
       api.close();
     },
   );
+  test(
+    'Empty history clears the previous total, measured zero is valid',
+    () async {
+      final now = DateTime(2026, 10, 2, 13, 30);
+      final end = now.millisecondsSinceEpoch ~/ 1000;
+      final hours = [
+        {
+          'hour': '2026-10-02T13',
+          'iface': {'down': 0, 'up': 0},
+        },
+      ];
+      final api = RouterApi(
+        Uri.parse('https://router.example.com'),
+        clock: () => now,
+        client: MockClient((request) async {
+          final method = jsonDecode(request.body)['params'][2];
+          final response = switch (method) {
+            'login' => [
+              0,
+              {'ubus_rpc_session': 'test'},
+            ],
+            'getHourlyChunk' => [4],
+            'getHourly' => [
+              0,
+              {'hours': hours},
+            ],
+            'getSeries' => [
+              0,
+              {
+                'range': '24h',
+                'interval': 60,
+                'points': [
+                  [end - 90000, 50000, 1000, 4000, 0, 1],
+                  [end - 60, 0, 0, 0, 0, 0],
+                ],
+              },
+            ],
+            _ => throw StateError('Unexpected call $method'),
+          };
+          return http.Response(jsonEncode({'result': response}), 200);
+        }),
+      );
+      addTearDown(api.close);
+      await api.login('u', 'p');
+      final idle = await api.fetch(section: RouterSection.traffic);
+      expect(idle.trafficWindow!.hasWanTotals, isTrue);
+      expect(idle.trafficWindow!.headlineDown, 0);
+      expect(idle.series!.points, hasLength(1));
+      expect(idle.series!.peakBytesPerSecond, 0);
+      hours.clear();
+      final empty = await api.fetch(
+        section: RouterSection.traffic,
+        previous: idle,
+      );
+      expect(empty.trafficWindow, isNull);
+      expect(empty.windowError, isNull);
+    },
+  );
 }

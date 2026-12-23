@@ -382,9 +382,6 @@ class _TrafficV2Api extends _FakeRouterApi {
         downBytesPerSecond: 2048,
         upBytesPerSecond: 0,
         at: now,
-        packetsDown: 10,
-        packetsUp: 0,
-        expiresAt: now.add(const Duration(seconds: 3)),
       ),
       series: TrafficSeries.fromJson({
         'interval': 60,
@@ -393,29 +390,6 @@ class _TrafficV2Api extends _FakeRouterApi {
           [end, 1800, 0, 0, 0, 0],
         ],
       }),
-      trafficInterval: TrafficInterval.tryParse({
-        'schema': 1,
-        'source': 'conntrack',
-        'id': 'a',
-        'coverage': 'limited',
-        'start': end - 10,
-        'end': end,
-        'expires': end + 5,
-        'interval_ms': 10000,
-        'sample_mono_ms': 11000,
-        'up': 100,
-        'down': 300,
-        'rows': [
-          {
-            'mac': '02:11:22:33:44:55',
-            'up': 100,
-            'down': 300,
-            'protocol': 'TCP',
-            'application': 'GitHub',
-            'site': 'github.com',
-          },
-        ],
-      }, now: now),
       trafficWindow: TrafficSummary.fromHourly({
         'hours': [
           {
@@ -443,7 +417,7 @@ class _TrafficV2Api extends _FakeRouterApi {
 }
 
 void main() {
-  testWidgets('Traffic v2 expires rates and PPS while another read stalls', (
+  testWidgets('Overview keeps the last byte rates while the live read stalls', (
     tester,
   ) async {
     final api = _TrafficV2Api();
@@ -453,12 +427,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('10 PPS'), findsOneWidget);
-    expect(find.text('0 PPS'), findsOneWidget);
+    expect(find.textContaining('PPS'), findsNothing);
     expect(find.text('2.0 KiB/s'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 4));
-    expect(find.text('2.0 KiB/s'), findsNothing);
-    expect(find.text('10 PPS'), findsNothing);
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('2.0 KiB/s'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     api.pending.complete(RouterSnapshot(fetchedAt: DateTime.now()));
   });
@@ -491,19 +463,21 @@ void main() {
       await tester.ensureVisible(tile);
       await tester.tap(tile);
       await tester.pumpAndSettle();
-      expect(find.text('最近一次采样'), findsOneWidget);
-      expect(find.textContaining('github.com'), findsOneWidget);
-      expect(find.textContaining('部分流量'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 6));
-      expect(find.textContaining('github.com'), findsNothing);
+      expect(find.text('本次会话流量'), findsOneWidget);
+      expect(find.text('IPv4 地址'), findsOneWidget);
+      expect(find.text('MAC 地址'), findsOneWidget);
+      expect(find.text('最近一次采样'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('device-detail-close')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('流量').last);
       await tester.pumpAndSettle();
-      expect(find.text('1 秒峰值 2.0 KiB/s'), findsOneWidget);
-      expect(find.text('未归属'), findsOneWidget);
-      expect(find.textContaining('↓ 120 B'), findsOneWidget);
-      expect(find.textContaining('单小时最多 2'), findsOneWidget);
+      final peak = find.text('峰值 2.0 KiB/s');
+      expect(tester.widget<Text>(peak).maxLines, 1);
+      expect(find.text('流量明细'), findsNothing);
+      expect(find.text('GitHub'), findsOneWidget);
+      expect(find.text('145 B'), findsWidgets);
+      expect(find.textContaining('↓ 120 B'), findsNothing);
+      expect(find.textContaining('单小时'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });

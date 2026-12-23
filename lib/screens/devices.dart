@@ -15,8 +15,7 @@ class _DeviceIndex {
 }
 
 class _Devices extends StatelessWidget {
-  const _Devices({required this.snapshot, required this.updates});
-  final ValueListenable<RouterSnapshot?> updates;
+  const _Devices({required this.snapshot});
 
   final RouterSnapshot snapshot;
 
@@ -79,7 +78,7 @@ class _Devices extends StatelessWidget {
               children: [
                 for (var i = 0; i < rows.length; i++) ...[
                   if (i > 0) const _Hairline(),
-                  _DeviceTile(row: rows[i], updates: updates),
+                  _DeviceTile(row: rows[i]),
                 ],
               ],
             ),
@@ -105,8 +104,7 @@ class _Devices extends StatelessWidget {
 }
 
 class _DeviceTile extends StatelessWidget {
-  const _DeviceTile({required this.row, required this.updates});
-  final ValueListenable<RouterSnapshot?> updates;
+  const _DeviceTile({required this.row});
 
   final _DeviceRow row;
 
@@ -118,7 +116,7 @@ class _DeviceTile extends StatelessWidget {
     return InkWell(
       key: ValueKey('device-${row.ip}'),
       borderRadius: BorderRadius.circular(12),
-      onTap: () => _showDeviceDetails(context, row, identity, updates),
+      onTap: () => _showDeviceDetails(context, row, identity),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 10),
         child: Row(
@@ -275,7 +273,6 @@ void _showDeviceDetails(
   BuildContext context,
   _DeviceRow row,
   DeviceIdentity identity,
-  ValueListenable<RouterSnapshot?> updates,
 ) {
   showModalBottomSheet<void>(
     context: context,
@@ -285,7 +282,6 @@ void _showDeviceDetails(
     barrierColor: Theme.of(context).platform == TargetPlatform.iOS
         ? Colors.transparent
         : null,
-    builder: (context) =>
-        _DeviceDetailSheet(row: row, identity: identity, updates: updates),
+    builder: (context) => _DeviceDetailSheet(row: row, identity: identity),
   );
 }
