@@ -72,12 +72,58 @@ class PreparationTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 prepare.prepare_cocoapods()
 
-    def test_macos_prewarms_the_device_in_the_existing_prepare_step(self):
-        root = Path("/checkout")
-        with patch.object(prepare.sys, "platform", "darwin"), patch.object(prepare.subprocess, "run") as call:
-            prepare.prepare_simulator(root)
-        call.assert_called_once_with([prepare.sys.executable, "/checkout/tools/render-ios-preview.py",
-                                      "--prepare-device"], cwd=root, check=True, timeout=610)
+    def test_workflow_builds_before_boot_and_only_publishes_successful_pages(self):
+        source = (TOOLS.parent / ".github/workflows/ios-preview.yml").read_text(encoding="utf-8")
+        steps = source.split("      - ")
+        def step(command):
+            matches = [i for i, body in enumerate(steps) if command + "\n" in body]
+            self.assertEqual(len(matches), 1, command)
+            return matches[0]
+        order = [step(command) for command in (
+            "run: flutter pub get", "run: python3 tools/prepare-ios-preview.py",
+            "run: flutter analyze --no-pub --fatal-infos",
+            "run: python3 tools/prepare-ios-preview.py --build", "name: ios-preview-build-logs",
+            "run: python3 tools/render-ios-preview.py --prepare-device",
+            "run: python3 tools/render-ios-preview.py", "name: ios-native-pages",
+        )]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("if: always()", steps[order[-1]])
+        self.assertIn("if-no-files-found: error", steps[order[-1]])
+
+    def test_discovery_timeout_retries_with_only_remaining_budget(self):
+        def build(args, **kwargs):
+            if call.call_count == 1:
+                kwargs["stdout"].write(
+                    "Unexpected failure to get Xcode build settings: ProcessException: Process timed out:\n"
+                    "No Xcode build settings have been found. Please check possible errors above.\n")
+                return subprocess.CompletedProcess(args, 1)
+            return subprocess.CompletedProcess(args, 0)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                prepare.subprocess, "run", side_effect=build) as call, patch.object(
+                prepare.time, "monotonic", side_effect=[100, 100, 900]):
+            prepare.build_preview(Path(directory))
+            self.assertEqual([c.kwargs["timeout"] for c in call.call_args_list],
+                             [prepare.BUILD_SECONDS, prepare.BUILD_SECONDS - 800])
+            self.assertEqual(len(list(Path(directory).glob("ios-preview-diagnostics/*.log"))), 2)
+
+    def test_configuration_and_compile_errors_are_not_retried(self):
+        for error in ("No Xcode build settings have been found", "Swift compilation failed"):
+            def failed(args, **kwargs):
+                kwargs["stdout"].write(error)
+                return subprocess.CompletedProcess(args, 1)
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory, patch.object(
+                    prepare.subprocess, "run", side_effect=failed) as call:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    prepare.build_preview(Path(directory))
+                call.assert_called_once()
+
+    def test_build_timeout_leaves_diagnostics_and_stops(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                prepare.subprocess, "run", side_effect=subprocess.TimeoutExpired("flutter", 1)) as call:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                prepare.build_preview(Path(directory))
+            call.assert_called_once()
+            self.assertTrue((Path(directory) / "ios-preview-diagnostics/flutter-build-1.log").is_file())
 
     def fixture(self, directory):
         root = Path(directory)
@@ -100,7 +146,8 @@ class PreparationTests(unittest.TestCase):
             self.assertIn("await WidgetsBinding.instance.endOfFrame", dart)
             self.assertIn("'nonce': config['nonce']", dart)
             self.assertIn("if (tab == 4)", dart)
-            self.assertIn("_showDeviceDetails(context, row,", dart)
+            self.assertIn("_liveSnapshot.value = snapshot;", dart)
+            self.assertIn("_showDeviceDetails(context, row, DeviceIdentity.fromName(row.name), _liveSnapshot);", dart)
             self.assertIn("if (tab == 5)", dart)
             self.assertIn("scroll!.position.jumpTo", dart)
             self.assertIn("if (tab == 6)", dart)

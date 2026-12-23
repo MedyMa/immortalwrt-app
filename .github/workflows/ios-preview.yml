@@ -28,24 +28,31 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - name: Prepare isolated preview
+      - name: Prepare preview sources
         run: python3 tools/prepare-ios-preview.py
+      - name: Analyze injected preview
+        run: flutter analyze --no-pub --fatal-infos
       - name: Build native preview with Xcode diagnostics
+        id: build
+        timeout-minutes: 20
         run: python3 tools/prepare-ios-preview.py --build
-      - name: Render all pages in iOS 27
-        # Script has a 540 second render deadline + at most 40 seconds cleanup.
-        timeout-minutes: 12
-        run: python3 tools/render-ios-preview.py
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ios-native-pages
-          path: ios-native-pages/*.png
-          if-no-files-found: error
       - name: Upload Xcode build diagnostics
-        if: always()
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: ios-preview-build-logs
           path: ios-preview-diagnostics/*.log
           if-no-files-found: warn
+      # Keep the simulator and SpringBoard off the runner during Xcode discovery.
+      - name: Prepare isolated iOS 27 simulator
+        timeout-minutes: 11
+        run: python3 tools/render-ios-preview.py --prepare-device
+      - name: Render all pages in iOS 27
+        # Script has a 540 second render deadline + at most 40 seconds cleanup.
+        timeout-minutes: 12
+        run: python3 tools/render-ios-preview.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-native-pages
+          path: ios-native-pages/ios-*.png
+          if-no-files-found: error

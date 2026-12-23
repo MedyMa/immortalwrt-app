@@ -210,10 +210,9 @@ def cleanup_device(device):
 
 
 def prepare_device(session=Path(SESSION_NAME)):
-    """Warm native display services before the existing Flutter build step.
+    """Warm native display services after Xcode has built the preview.
 
     The SpringBoard warmup is discarded; it never counts as an app page.
-    Hosted CI disposes of the runner if the subsequent build fails or cancels.
     The render phase cleans up its specifically recorded device on all exits.
     """
     # Cold boot and the first display capture share a single bounded window.
@@ -231,7 +230,7 @@ def prepare_device(session=Path(SESSION_NAME)):
         pending.write_text(json.dumps(identity), encoding="utf-8")
         pending.replace(session)
         prepared = True
-        print("Isolated simulator and native display prepared before Flutter build", flush=True)
+        print("Isolated simulator and native display ready for rendering", flush=True)
     finally:
         warmup.unlink(missing_ok=True)
         pending.unlink(missing_ok=True)

@@ -2,35 +2,43 @@
 from pathlib import Path
 import subprocess
 import sys
+import time
+
+
+BUILD_SECONDS = 18 * 60
 
 
 def build_preview(root):
     """Keep Xcode discovery failures observable and retry that phase once.
 
     Flutter's build-settings query has a one-minute timeout with one internal
-    retry. A cold preview runner can exhaust both while the prepared simulator
-    and Swift package discovery are starting. Compilation/signing failures are
-    not retried, and a failed second build remains a failed CI step.
+    retry. Both Flutter attempts share one deadline, leaving time for simulator
+    boot and rendering. Compilation and signing failures stop immediately.
     """
     logs = root / "ios-preview-diagnostics"
     logs.mkdir(exist_ok=True)
-    command = ["flutter", "build", "ios", "--simulator", "--debug", "--verbose"]
+    command = ["flutter", "build", "ios", "--simulator", "--debug", "--no-pub", "--verbose"]
+    deadline = time.monotonic() + BUILD_SECONDS
     for attempt in (1, 2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("iOS preview build deadline exceeded")
         output = logs / f"flutter-build-{attempt}.log"
         print(f"Building iOS preview, attempt {attempt}; log: {output}", flush=True)
         with output.open("w", encoding="utf-8") as stream:
             try:
                 result = subprocess.run(command, cwd=root, stdout=stream,
-                                        stderr=subprocess.STDOUT, timeout=1200)
+                                        stderr=subprocess.STDOUT, timeout=remaining)
             except subprocess.TimeoutExpired:
-                print("iOS preview build exceeded 20 minutes", flush=True)
+                print("iOS preview build deadline exceeded", flush=True)
                 raise
         text = output.read_text(encoding="utf-8", errors="replace")
         print("\n".join(text.splitlines()[-100:]), flush=True)
         if result.returncode == 0:
             return
-        if attempt == 1 and "No Xcode build settings have been found" in text:
-            print("Xcode discovery returned no build settings; retrying once with warm caches", flush=True)
+        if (attempt == 1 and "No Xcode build settings have been found" in text
+                and "failure to get Xcode build settings: ProcessException: Process timed out" in text):
+            print("Xcode discovery timed out; retrying once with warm caches", flush=True)
             continue
         raise subprocess.CalledProcessError(result.returncode, command)
 
@@ -43,12 +51,6 @@ def prepare_cocoapods():
     # Use our own named CDN source, leaving the runner's other repos intact.
     subprocess.run(["pod", "repo", "add-cdn", "immortalwrt-preview",
                     "https://cdn.cocoapods.org/"], check=True, timeout=120)
-
-
-def prepare_simulator(root):
-    if sys.platform == "darwin":
-        subprocess.run([sys.executable, str(root / "tools/render-ios-preview.py"), "--prepare-device"],
-                       cwd=root, check=True, timeout=610)
 
 
 def replace_once(source, anchor, replacement, label):
@@ -76,7 +78,12 @@ DART_LOADER = """  Future<void> _loadPreview() async {
     final tab = config!['tab'] as int;
     if (tab < 0 || tab > 6) throw StateError('Invalid preview tab');
     if (!mounted) return;
-    setState(() { _snapshot = previewSnapshot(); _tab = tab == 4 ? 1 : tab >= 5 ? 0 : tab; });
+    final snapshot = previewSnapshot();
+    _liveSnapshot.value = snapshot;
+    setState(() {
+      _snapshot = snapshot;
+      _tab = tab == 4 ? 1 : tab >= 5 ? 0 : tab;
+    });
     // Wait for the fixture page to be painted, including its native views.
     await WidgetsBinding.instance.endOfFrame;
     await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -99,14 +106,12 @@ DART_LOADER = """  Future<void> _loadPreview() async {
       }
       scroll!.position.jumpTo(300.0.clamp(0.0, scroll!.position.maxScrollExtent));
       await WidgetsBinding.instance.endOfFrame;
-    }
-    if (tab == 4) {
-      final row = _DeviceIndex.of(_snapshot!).rows.first;
-      _showDeviceDetails(context, row, DeviceIdentity.fromName(row.name));
+    } else if (tab == 4) {
+      final row = _DeviceIndex.of(snapshot).rows.first;
+      _showDeviceDetails(context, row, DeviceIdentity.fromName(row.name), _liveSnapshot);
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await WidgetsBinding.instance.endOfFrame;
-    }
-    if (tab == 6) {
+    } else if (tab == 6) {
       _showConnection();
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await WidgetsBinding.instance.endOfFrame;
@@ -184,4 +189,3 @@ if __name__ == "__main__":
     else:
         prepare(root)
         prepare_cocoapods()
-        prepare_simulator(root)
