@@ -77,7 +77,7 @@ class PreparationTests(unittest.TestCase):
         with patch.object(prepare.sys, "platform", "darwin"), patch.object(prepare.subprocess, "run") as call:
             prepare.prepare_simulator(root)
         call.assert_called_once_with([prepare.sys.executable, "/checkout/tools/render-ios-preview.py",
-                                      "--prepare-device"], cwd=root, check=True, timeout=350)
+                                      "--prepare-device"], cwd=root, check=True, timeout=610)
 
     def fixture(self, directory):
         root = Path(directory)
@@ -272,6 +272,46 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(len([c for c in calls if simctl_action(c) == "io"]), 15)
             self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
             self.assertFalse(session.exists())
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_cold_boot_status_reconnects_to_the_same_simulator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            session = Path(directory) / render.SESSION_NAME
+            checks = []
+
+            def slow_boot(args, **kwargs):
+                if simctl_action(args) == "bootstatus":
+                    checks.append((args, kwargs["deadline"]))
+                    if len(checks) == 1:
+                        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=slow_boot):
+                render.prepare_device(session)
+            self.assertTrue(session.exists())
+            self.assertEqual(len(checks), 2)
+            self.assertEqual(checks[0], checks[1])
+            self.assertEqual(sum(simctl_action(c) == "boot" for c in calls), 1)
+            self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 1)
+
+    def test_boot_status_stall_fails_closed_before_warmup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            session = Path(directory) / render.SESSION_NAME
+
+            def stuck(args, **kwargs):
+                if simctl_action(args) == "bootstatus":
+                    calls.append(args)
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=stuck):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    render.prepare_device(session)
+            self.assertFalse(session.exists())
+            self.assertEqual(sum(simctl_action(c) == "bootstatus" for c in calls), 2)
+            self.assertFalse(any(simctl_action(c) in ("io", "install", "launch") for c in calls))
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_display_warmup_timeout_cleans_device_without_a_prepared_session(self):

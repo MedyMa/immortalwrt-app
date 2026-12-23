@@ -189,7 +189,16 @@ def boot_device(device, deadline):
             print(f"Simulator desktop unavailable; using simctl headless display: {error}", flush=True)
     else:
         print("Simulator.app is not installed; using simctl headless display", flush=True)
-    run(["xcrun", "simctl", "bootstatus", device, "-b"], timeout=180, deadline=deadline)
+    # On a cold Xcode 27 host the boot can outlive the simctl client.
+    # Reconnect to the same boot, never create a second device or assume readiness.
+    for attempt in range(2):
+        try:
+            run(["xcrun", "simctl", "bootstatus", device, "-b"], timeout=180, deadline=deadline)
+            return
+        except subprocess.TimeoutExpired:
+            if attempt or time.monotonic() >= deadline:
+                raise
+            print("Cold simulator still starting, rechecking boot status once", flush=True)
 
 
 def cleanup_device(device):
@@ -207,7 +216,8 @@ def prepare_device(session=Path(SESSION_NAME)):
     Hosted CI disposes of the runner if the subsequent build fails or cancels.
     The render phase cleans up its specifically recorded device on all exits.
     """
-    deadline = time.monotonic() + 300
+    # Cold boot and the first display capture share a single bounded window.
+    deadline = time.monotonic() + 540
     device = None
     prepared = False
     warmup = session.parent / ".ios-preview-warmup.png"

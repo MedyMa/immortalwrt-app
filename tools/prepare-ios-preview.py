@@ -48,7 +48,7 @@ def prepare_cocoapods():
 def prepare_simulator(root):
     if sys.platform == "darwin":
         subprocess.run([sys.executable, str(root / "tools/render-ios-preview.py"), "--prepare-device"],
-                       cwd=root, check=True, timeout=350)
+                       cwd=root, check=True, timeout=610)
 
 
 def replace_once(source, anchor, replacement, label):
