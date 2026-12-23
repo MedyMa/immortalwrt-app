@@ -152,6 +152,10 @@ class PreparationTests(unittest.TestCase):
             self.assertIn("scroll!.position.jumpTo", dart)
             self.assertIn("if (tab == 6)", dart)
             self.assertIn("_showConnection();", dart)
+            self.assertIn("runApp(ImmortalWrtApp(key: UniqueKey()))", dart)
+            swift = (root / "ios/Runner/AppDelegate.swift").read_text()
+            self.assertIn('config["session"] as? String == session', swift)
+            self.assertIn('payload["nonce"] as? String == nonce', swift)
 
     def test_missing_swift_anchor_fails_before_any_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -236,9 +240,27 @@ class ScreenshotTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
+    def setUp(self):
+        # Simulate the app acknowledging only the on-disk request. The host
+        # still has to publish a new page before every screenshot.
+        original = render.request_page
+        self.requests = []
+
+        def acknowledge(marker, session, tab, appearance):
+            expected = original(marker, session, tab, appearance)
+            self.assertFalse(marker.exists())
+            payload = json.loads(marker.with_name("ios-preview-request.json").read_text())
+            self.requests.append(dict(payload))
+            self.assertEqual(payload.pop("session"), session)
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+            return expected
+
+        pages = patch.object(render, "request_page", side_effect=acknowledge)
+        pages.start()
+        self.addCleanup(pages.stop)
+
     def simulated(self, directory, failure=None):
         calls = []
-        state = {}
         device_state = {}
         container = Path(directory) / "container"
         (container / "Documents").mkdir(parents=True)
@@ -272,10 +294,9 @@ class RenderTests(unittest.TestCase):
                 if failure == "launch":
                     raise subprocess.TimeoutExpired(args, 20)
                 env = kwargs["env"]
-                state.update(nonce=env["SIMCTL_CHILD_IOS_PREVIEW_NONCE"],
-                             tab=int(env["SIMCTL_CHILD_IOS_PREVIEW_TAB"]),
-                             appearance=env["SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE"])
-                (container / "Documents/ios-preview-ready.json").write_text(json.dumps(state), encoding="utf-8")
+                request = container / "Documents/ios-preview-request.json"
+                self.assertEqual(json.loads(request.read_text())["session"],
+                                 env["SIMCTL_CHILD_IOS_PREVIEW_SESSION"])
             if action == "io":
                 png(Path(args[-1]), lambda x, y: (0, 0, 0) if failure == "black" else
                     ((20, 20, 20) if x < 64 else (180, 180, 180)))
@@ -289,7 +310,11 @@ class RenderTests(unittest.TestCase):
             with patch.object(render, "run", side_effect=fake):
                 render.render(out)
             self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
-            self.assertEqual(len([c for c in calls if simctl_action(c) == "launch"]), 14)
+            self.assertEqual(len([c for c in calls if simctl_action(c) == "launch"]), 1)
+            self.assertEqual([(r["tab"], r["appearance"]) for r in self.requests],
+                             [(t, a) for a in ("light", "dark") for t in range(7)])
+            self.assertEqual(len({r["session"] for r in self.requests}), 1)
+            self.assertEqual(len({r["nonce"] for r in self.requests}), 14)
             self.assertTrue((out / "ios-light-5.png").exists())
             self.assertTrue((out / "ios-dark-5.png").exists())
             self.assertTrue((out / "ios-light-6.png").exists())
@@ -482,32 +507,39 @@ class RenderTests(unittest.TestCase):
                 render.render(Path(directory) / "out")
             self.assertEqual(timeouts, [120])
 
-    def test_third_launch_retry_replaces_stale_reply_within_the_same_deadline(self):
+    def test_launch_retry_changes_session_and_page_nonce_within_same_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
             launches = []
-            marker = Path(directory) / "container/Documents/ios-preview-ready.json"
 
             def slow_launch(args, **kwargs):
                 if simctl_action(args) == "launch":
                     launches.append(kwargs)
-                    if len(launches) == 3:
-                        fake(args, **kwargs)  # App replied despite the client timeout.
+                    if len(launches) == 1:
                         raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-                    if len(launches) == 4:
-                        self.assertFalse(marker.exists())
                 return fake(args, **kwargs)
 
             with patch.object(render, "run", side_effect=slow_launch):
                 render.render(Path(directory) / "out")
-            self.assertEqual(len(launches), 15)
+            self.assertEqual(len(launches), 2)
             self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 14)
-            self.assertEqual(launches[2]["deadline"], launches[3]["deadline"])
-            self.assertEqual(launches[2]["timeout"], 60)
-            first, retry = (entry["env"] for entry in launches[2:4])
-            self.assertNotEqual(first["SIMCTL_CHILD_IOS_PREVIEW_NONCE"], retry["SIMCTL_CHILD_IOS_PREVIEW_NONCE"])
-            for key in ("SIMCTL_CHILD_IOS_PREVIEW_TAB", "SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE"):
+            self.assertEqual(launches[0]["deadline"], launches[1]["deadline"])
+            self.assertEqual(launches[0]["timeout"], 60)
+            first, retry = self.requests[:2]
+            for key in ("session", "nonce"):
+                self.assertNotEqual(first[key], retry[key])
+            for key in ("tab", "appearance"):
                 self.assertEqual(first[key], retry[key])
+
+    def test_unacknowledged_next_page_does_not_repeat_last_screenshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "wait_ready", side_effect=[None, TimeoutError()]):
+                with self.assertRaises(TimeoutError):
+                    render.render(Path(directory) / "out")
+            self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 1)
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_persistent_install_timeout_stops_before_capture(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -122,27 +122,49 @@ DART_LOADER = """  Future<void> _loadPreview() async {
       'tab': tab,
       'appearance': Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light',
     });
+
+    // Keep this frame on screen until the host finishes capturing it.
+    // Replace the entire app (including Navigator, sheets, scroll and tab
+    // state) on a new request without killing the simulator process.
+    while (mounted) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted) return;
+      final next = await channel.invokeMapMethod<String, dynamic>('configuration');
+      if (mounted && next?['nonce'] != config['nonce']) {
+        runApp(ImmortalWrtApp(key: UniqueKey()));
+        return;
+      }
+    }
   }
 """
 
 SWIFT_CHANNEL = """    previewChannel = FlutterMethodChannel(name: "com.medyma.immortalwrt/preview",
                                           binaryMessenger: registrar.messenger())
     previewChannel?.setMethodCallHandler { call, result in
-      let env = ProcessInfo.processInfo.environment
+      let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+      let request = directory.appendingPathComponent("ios-preview-request.json")
+      guard let session = ProcessInfo.processInfo.environment["IOS_PREVIEW_SESSION"],
+            let data = try? Data(contentsOf: request),
+            let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            config["session"] as? String == session,
+            let nonce = config["nonce"] as? String, !nonce.isEmpty,
+            let tab = config["tab"] as? Int, (0...6).contains(tab),
+            let appearance = config["appearance"] as? String, ["light", "dark"].contains(appearance) else {
+        result(FlutterError(code: "preview_request", message: "Invalid preview request", details: nil))
+        return
+      }
       switch call.method {
       case "configuration":
-        result(["tab": Int(env["IOS_PREVIEW_TAB"] ?? "") ?? -1,
-                "nonce": env["IOS_PREVIEW_NONCE"] ?? ""])
+        result(["tab": tab, "nonce": nonce])
       case "ready":
         guard let payload = call.arguments as? [String: Any],
-              payload["nonce"] as? String == env["IOS_PREVIEW_NONCE"],
-              payload["tab"] as? Int == Int(env["IOS_PREVIEW_TAB"] ?? ""),
-              payload["appearance"] as? String == env["IOS_PREVIEW_APPEARANCE"] else {
+              payload["nonce"] as? String == nonce,
+              payload["tab"] as? Int == tab,
+              payload["appearance"] as? String == appearance else {
           result(FlutterError(code: "preview_mismatch", message: "Unexpected preview page", details: nil))
           return
         }
         do {
-          let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
           let data = try JSONSerialization.data(withJSONObject: payload)
           try data.write(to: directory.appendingPathComponent("ios-preview-ready.json"), options: .atomic)
           result(nil)

@@ -239,25 +239,33 @@ def prepare_device(session=Path(SESSION_NAME)):
             session.unlink(missing_ok=True)
 
 
-def launch_page(device, marker, tab, appearance, deadline):
-    """Retry one stalled simctl launch without accepting the old process's reply."""
+def request_page(marker, session, tab, appearance):
+    expected = dict(nonce=uuid.uuid4().hex, tab=tab, appearance=appearance)
+    request = marker.with_name("ios-preview-request.json")
+    pending = request.with_suffix(".tmp")
+    marker.unlink(missing_ok=True)
+    pending.write_text(json.dumps(dict(expected, session=session)), encoding="utf-8")
+    pending.replace(request)
+    print(f"Requested {appearance} page {tab}", flush=True)
+    return expected
+
+
+def launch_preview(device, marker, tab, appearance, deadline):
+    """Launch once per gallery. A timed-out process cannot acknowledge a retry."""
     for attempt in range(2):
-        expected = dict(nonce=uuid.uuid4().hex, tab=tab, appearance=appearance)
-        marker.unlink(missing_ok=True)
-        env = dict(os.environ, SIMCTL_CHILD_IOS_PREVIEW_TAB=str(tab),
-                   SIMCTL_CHILD_IOS_PREVIEW_NONCE=expected["nonce"],
-                   SIMCTL_CHILD_IOS_PREVIEW_APPEARANCE=appearance)
-        print(f"Launching {appearance} page {tab}, attempt {attempt + 1}", flush=True)
+        session = uuid.uuid4().hex
+        expected = request_page(marker, session, tab, appearance)
+        env = dict(os.environ, SIMCTL_CHILD_IOS_PREVIEW_SESSION=session)
         try:
             run(["xcrun", "simctl", "launch", "--terminate-running-process", device, BUNDLE],
                 timeout=60, deadline=deadline, env=env)
         except subprocess.TimeoutExpired:
             if attempt or time.monotonic() >= deadline:
                 raise
-            print("simctl launch timed out, retrying with a fresh page nonce", flush=True)
+            print("simctl launch timed out, retrying with a fresh session", flush=True)
             continue
         wait_ready(marker, expected, deadline)
-        return
+        return session
 
 
 def render(out=Path("ios-native-pages")):
@@ -283,7 +291,11 @@ def render(out=Path("ios-native-pages")):
             for tab in range(7):
                 cold_start = appearance == "light" and tab == 0
                 page_deadline = min(deadline, time.monotonic() + PAGE_SECONDS)
-                launch_page(device, marker, tab, appearance, page_deadline)
+                if cold_start:
+                    gallery = launch_preview(device, marker, tab, appearance, page_deadline)
+                else:
+                    expected = request_page(marker, gallery, tab, appearance)
+                    wait_ready(marker, expected, page_deadline)
                 pending = out / f"pending-{appearance}-{tab}.png"
                 try:
                     run(["xcrun", "simctl", "io", device, "screenshot", str(pending)],
