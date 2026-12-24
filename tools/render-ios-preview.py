@@ -11,7 +11,8 @@ import zlib
 
 BUNDLE = "com.medyma.immortalwrtApp"
 RENDER_SECONDS = 540
-PAGE_SECONDS = 120
+READY_SECONDS = 120
+CAPTURE_SECONDS = 120
 SESSION_NAME = ".ios-preview-device.json"
 
 
@@ -314,14 +315,22 @@ def render(out=Path("ios-native-pages")):
             run(["xcrun", "simctl", "ui", device, "appearance", appearance], deadline=deadline)
             for tab in range(7):
                 cold_start = appearance == "light" and tab == 0
-                page_deadline = min(deadline, time.monotonic() + PAGE_SECONDS)
+                # A slow frame acknowledgement must not consume the screenshot
+                # budget. The overall render deadline still caps both phases.
+                ready_started = time.monotonic()
+                ready_deadline = min(deadline, ready_started + READY_SECONDS)
                 if cold_start:
-                    gallery = launch_preview(device, marker, tab, appearance, page_deadline)
+                    gallery = launch_preview(device, marker, tab, appearance, ready_deadline)
                 else:
                     expected = request_page(marker, gallery, tab, appearance)
-                    wait_ready(marker, expected, page_deadline)
+                    wait_ready(marker, expected, ready_deadline)
+                ready_elapsed = time.monotonic() - ready_started
+                capture_deadline = min(deadline, time.monotonic() + CAPTURE_SECONDS)
+                remaining = capture_deadline - time.monotonic()
+                print(f"Ready {appearance} page {tab} after {ready_elapsed:.1f}s; "
+                      f"capture budget {remaining:.1f}s", flush=True)
                 capture_page(device, marker, gallery, tab, appearance, out,
-                             page_deadline, cold_start)
+                             capture_deadline, cold_start)
     finally:
         if device:
             cleanup_device(device)

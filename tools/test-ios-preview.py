@@ -470,6 +470,72 @@ class RenderTests(unittest.TestCase):
             self.assertEqual([s['timeout'] for s in screenshots], [60] + [45] * 13)
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
+    def test_slow_page_acknowledgement_does_not_starve_capture(self):
+        # Reproduce Run #60: page 3 acknowledged at +115s, after which
+        # the old shared 120s deadline allowed only 5s for screenshot.
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            now = [1000.0]
+            original_wait = render.wait_ready
+            effective_timeouts = []
+            delayed = []
+
+            def slow_ready(marker, expected, deadline):
+                if expected["tab"] == 3 and expected["appearance"] == "light" and not delayed:
+                    delayed.append(True)
+                    now[0] += 115
+                return original_wait(marker, expected, deadline)
+
+            def capture(args, **kwargs):
+                if simctl_action(args) == "io" and "light-3-" in args[-1]:
+                    budget = min(kwargs["timeout"], kwargs["deadline"] - now[0])
+                    effective_timeouts.append(budget)
+                    if budget < 12:
+                        now[0] += budget
+                        raise subprocess.TimeoutExpired(args, budget)
+                    now[0] += 12
+                return fake(args, **kwargs)
+
+            with patch.object(render.time, "monotonic", side_effect=lambda: now[0]), patch.object(
+                    render, "wait_ready", side_effect=slow_ready), patch.object(render, "run", side_effect=capture):
+                out = Path(directory) / "out"
+                render.render(out)
+            self.assertEqual(effective_timeouts, [45])
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+
+    def test_global_deadline_still_caps_capture_after_slow_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            now = [1000.0]
+            original_wait = render.wait_ready
+            seen = []
+
+            def slow_ready(marker, expected, deadline):
+                if expected["tab"] == 3 and expected["appearance"] == "light":
+                    now[0] += 115
+                return original_wait(marker, expected, deadline)
+
+            def capture(args, **kwargs):
+                if simctl_action(args) == "io" and "light-2-" in args[-1]:
+                    # Prior phases have consumed all but 120s of global time.
+                    now[0] = 1000.0 + render.RENDER_SECONDS - 120
+                if simctl_action(args) == "io" and "light-3-" in args[-1]:
+                    budget = min(kwargs["timeout"], kwargs["deadline"] - now[0])
+                    seen.append(budget)
+                    now[0] += budget
+                    raise subprocess.TimeoutExpired(args, budget)
+                return fake(args, **kwargs)
+
+            with patch.object(render.time, "monotonic", side_effect=lambda: now[0]), patch.object(
+                    render, "wait_ready", side_effect=slow_ready), patch.object(render, "run", side_effect=capture):
+                out = Path(directory) / "out"
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    render.render(out)
+            self.assertEqual(seen, [5])
+            self.assertFalse((out / "ios-light-3.png").exists())
+            self.assertEqual(self.requests[-1]["tab"], 3)
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
     def test_capture_timeout_retries_with_new_ack_and_output_in_same_budget(self):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
