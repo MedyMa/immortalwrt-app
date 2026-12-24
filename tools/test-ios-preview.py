@@ -467,7 +467,80 @@ class RenderTests(unittest.TestCase):
                 render.render(Path(directory) / "out")
             self.assertEqual(len(screenshots), 14)
             self.assertTrue(all('deadline' in s for s in screenshots))
-            self.assertEqual([s['timeout'] for s in screenshots], [60] + [30] * 13)
+            self.assertEqual([s['timeout'] for s in screenshots], [60] + [45] * 13)
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_capture_timeout_retries_with_new_ack_and_output_in_same_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            captures = []
+
+            def slow_capture(args, **kwargs):
+                if simctl_action(args) == "io" and "light-3-" in args[-1]:
+                    captures.append((args[-1], kwargs))
+                    if len(captures) == 1:
+                        # Even an apparently valid file from a timed-out call
+                        # must not be used for the successful retry.
+                        fake(args, **kwargs)
+                        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=slow_capture):
+                render.render(out)
+            self.assertEqual(len(captures), 2)
+            self.assertNotEqual(captures[0][0], captures[1][0])
+            self.assertEqual(captures[0][1]["deadline"], captures[1][1]["deadline"])
+            self.assertEqual([c[1]["timeout"] for c in captures], [45, 60])
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+            self.assertEqual(list(out.glob("pending-*.png")), [])
+            self.assertEqual(sum(simctl_action(c) == "launch" for c in calls), 1)
+            requests = [r for r in self.requests if r["tab"] == 3 and r["appearance"] == "light"]
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(requests[0]["session"], requests[1]["session"])
+            self.assertNotEqual(requests[0]["nonce"], requests[1]["nonce"])
+
+    def test_persistent_capture_timeout_does_not_publish_or_advance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            deadlines = []
+
+            def stalled(args, **kwargs):
+                if simctl_action(args) == "io" and "light-3-" in args[-1]:
+                    deadlines.append(kwargs["deadline"])
+                    fake(args, **kwargs)
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=stalled):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    render.render(out)
+            self.assertEqual(len(deadlines), 2)
+            self.assertEqual(deadlines[0], deadlines[1])
+            self.assertEqual(sorted(p.name for p in out.glob("ios-*.png")),
+                             ["ios-light-0.png", "ios-light-1.png", "ios-light-2.png"])
+            self.assertEqual(list(out.glob("pending-*.png")), [])
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+            self.assertEqual(self.requests[-1]["tab"], 3)
+
+    def test_capture_retry_requires_fresh_page_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+
+            def stalled(args, **kwargs):
+                if simctl_action(args) == "io":
+                    calls.append(args)
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=stalled), patch.object(
+                    render, "wait_ready", side_effect=[None, TimeoutError()]):
+                with self.assertRaises(TimeoutError):
+                    render.render(out)
+            self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 1)
+            self.assertEqual(list(out.glob("*.png")), [])
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_startup_timeout_stops_before_install_and_cleans_simulator(self):

@@ -268,6 +268,30 @@ def launch_preview(device, marker, tab, appearance, deadline):
         return session
 
 
+def capture_page(device, marker, gallery, tab, appearance, out, page_deadline, cold_start):
+    """Retry one timed-out capture, with a fresh page acknowledgement and file."""
+    for attempt in range(2):
+        # A timed-out simctl client may still finish server-side. Never reuse
+        # its output path or publish it as the result of a later capture.
+        pending = out / f"pending-{appearance}-{tab}-{uuid.uuid4().hex}.png"
+        try:
+            if attempt:
+                expected = request_page(marker, gallery, tab, appearance)
+                wait_ready(marker, expected, page_deadline)
+            run(["xcrun", "simctl", "io", device, "screenshot", str(pending)],
+                timeout=60 if (cold_start or attempt) else 45, deadline=page_deadline)
+            validate_screenshot(pending)
+            pending.replace(out / f"ios-{appearance}-{tab}.png")
+            return
+        except subprocess.TimeoutExpired:
+            if attempt or time.monotonic() >= page_deadline:
+                raise
+            print(f"Screenshot timed out for {appearance} page {tab}; requesting fresh acknowledgement",
+                  flush=True)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def render(out=Path("ios-native-pages")):
     deadline = time.monotonic() + RENDER_SECONDS
     session = out.parent / SESSION_NAME
@@ -296,14 +320,8 @@ def render(out=Path("ios-native-pages")):
                 else:
                     expected = request_page(marker, gallery, tab, appearance)
                     wait_ready(marker, expected, page_deadline)
-                pending = out / f"pending-{appearance}-{tab}.png"
-                try:
-                    run(["xcrun", "simctl", "io", device, "screenshot", str(pending)],
-                        timeout=60 if cold_start else 30, deadline=page_deadline)
-                    validate_screenshot(pending)
-                    pending.replace(out / f"ios-{appearance}-{tab}.png")
-                finally:
-                    pending.unlink(missing_ok=True)
+                capture_page(device, marker, gallery, tab, appearance, out,
+                             page_deadline, cold_start)
     finally:
         if device:
             cleanup_device(device)
