@@ -1,6 +1,7 @@
 """Prepare an isolated display and capture only acknowledged preview pages."""
 import argparse
 import json
+from itertools import accumulate
 import os
 from pathlib import Path
 import struct
@@ -38,13 +39,21 @@ def wait_ready(marker, expected, deadline):
     raise TimeoutError(f"Preview page did not acknowledge readiness: {expected}")
 
 
-def validate_screenshot(path):
-    """Decode simulator RGB/RGBA PNGs using stdlib; reject black/blank content."""
+def validate_screenshot(path, deadline=None):
+    """Decode RGB/RGBA PNGs and reject black/blank content within the capture budget."""
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"Screenshot validation timed out: {path}")
+
+    check_deadline()
     data = path.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("Screenshot is not a PNG")
-    offset, compressed, header = 8, bytearray(), None
+    offset, compressed, header, ended = 8, bytearray(), None, False
     while offset < len(data):
+        check_deadline()
+        if offset + 12 > len(data):
+            raise ValueError("Truncated PNG")
         length = struct.unpack_from(">I", data, offset)[0]
         kind = data[offset + 4:offset + 8]
         payload = data[offset + 8:offset + 8 + length]
@@ -54,61 +63,81 @@ def validate_screenshot(path):
         if zlib.crc32(kind + payload) & 0xffffffff != crc:
             raise ValueError("Invalid PNG checksum")
         if kind == b"IHDR":
+            if header is not None or length != 13:
+                raise ValueError("Invalid PNG header")
             header = struct.unpack(">IIBBBBB", payload)
         elif kind == b"IDAT":
             compressed.extend(payload)
         offset += 12 + length
         if kind == b"IEND":
+            if length or offset != len(data):
+                raise ValueError("Invalid PNG end")
+            ended = True
             break
-    if header is None:
-        raise ValueError("Missing PNG header")
+    if header is None or not ended:
+        raise ValueError("Missing PNG header or end")
     width, height, depth, color, compression, filtering, interlace = header
     if depth != 8 or color not in (2, 6) or compression or filtering or interlace:
         raise ValueError(f"Unsupported simulator PNG format: {header}")
     if width < 100 or height < 100:
         raise ValueError("Screenshot dimensions are too small")
+    if width * height > 32_000_000:
+        raise ValueError("Screenshot dimensions exceed preview limit")
     channels = 3 if color == 2 else 4
     stride = width * channels
-    raw = zlib.decompress(compressed)
-    if len(raw) != (stride + 1) * height:
+    expected_size = (stride + 1) * height
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(compressed, expected_size + 1)
+    if len(raw) != expected_size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
         raise ValueError("Invalid PNG pixel data")
+    check_deadline()
+    # All filter bytes are checked, even outside the center-content sample or
+    # after enough bright pixels have proved that the screenshot is nonblank.
+    if any(method > 4 for method in raw[::stride + 1]):
+        raise ValueError("Invalid PNG filter")
+    first_y, end_y = height // 8, height * 7 // 8
+    xs = range(width // 10, width * 9 // 10, 4)
+    count = len(xs) * (end_y - first_y)
+    minimum, maximum, bright = 255, 0, 0
     previous = bytearray(stride)
-    minimum, maximum, bright, count = 255, 0, 0, 0
-    # Exclude the status bar and navigation bar: they can render over black content.
-    for y in range(height):
+    for y in range(end_y):
+        check_deadline()
         start = y * (stride + 1)
         method = raw[start]
         row = bytearray(raw[start + 1:start + 1 + stride])
-        if method > 4:
-            raise ValueError("Invalid PNG filter")
-        for i in range(stride):
-            left = row[i - channels] if i >= channels else 0
-            up = previous[i]
-            upper_left = previous[i - channels] if i >= channels else 0
-            if method == 1:
-                predictor = left
-            elif method == 2:
-                predictor = up
-            elif method == 3:
-                predictor = (left + up) // 2
-            elif method == 4:
-                p = left + up - upper_left
-                distances = (abs(p - left), abs(p - up), abs(p - upper_left))
-                predictor = (left, up, upper_left)[distances.index(min(distances))]
-            else:
-                predictor = 0
-            row[i] = (row[i] + predictor) & 255
-        if height // 8 <= y < height * 7 // 8:
-            for x in range(width // 10, width * 9 // 10, 4):
+        if method == 1:
+            # Each color channel has an independent running sum.
+            for channel in range(channels):
+                row[channel::channels] = bytes(value & 255 for value in accumulate(row[channel::channels]))
+        elif method == 2:
+            row = bytearray((value + up) & 255 for value, up in zip(row, previous))
+        elif method == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + (left + previous[i]) // 2) & 255
+        elif method == 4:
+            # Paeth predictor, preserving the PNG-specified tie order.
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                up = previous[i]
+                corner = previous[i - channels] if i >= channels else 0
+                pa, pb, pc = abs(up - corner), abs(left - corner), abs(left + up - 2 * corner)
+                predictor = left if pa <= pb and pa <= pc else up if pb <= pc else corner
+                row[i] = (row[i] + predictor) & 255
+        # Method 0 is already decoded; do not walk every byte for it.
+        if y >= first_y:
+            for x in xs:
                 i = x * channels
-                value = max(row[i:i + 3])
+                value = max(row[i], row[i + 1], row[i + 2])
                 minimum = min(minimum, value)
                 maximum = max(maximum, value)
                 bright += value > 35
-                count += 1
+            # The final denominator is fixed; both criteria are monotonic.
+            if count and bright / count >= 0.005 and maximum - minimum >= 12:
+                check_deadline()
+                return
         previous = row
-    if not count or bright / count < 0.005 or maximum - minimum < 12:
-        raise ValueError(f"Screenshot has black or blank page content: {path}")
+    raise ValueError(f"Screenshot has black or blank page content: {path}")
 
 
 def install_preview(device, deadline):
@@ -282,8 +311,14 @@ def capture_page(device, marker, gallery, tab, appearance, out, page_deadline, c
                 wait_ready(marker, expected, page_deadline)
             run(["xcrun", "simctl", "io", device, "screenshot", str(pending)],
                 timeout=60 if (cold_start or attempt) else 45, deadline=page_deadline)
-            validate_screenshot(pending)
+            validation_started = time.monotonic()
+            print(f"Validating {appearance} page {tab} PNG", flush=True)
+            validate_screenshot(pending, deadline=page_deadline)
+            if time.monotonic() >= page_deadline:
+                raise TimeoutError(f"Screenshot validation exceeded capture deadline: {appearance} page {tab}")
             pending.replace(out / f"ios-{appearance}-{tab}.png")
+            print(f"Captured {appearance} page {tab}; validation "
+                  f"{time.monotonic() - validation_started:.1f}s", flush=True)
             return
         except subprocess.TimeoutExpired:
             if attempt or time.monotonic() >= page_deadline:

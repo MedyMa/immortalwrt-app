@@ -236,6 +236,39 @@ class ScreenshotTests(unittest.TestCase):
                 png(path, lambda x, y: (20, 20, 20) if x < 64 else (180, 180, 180), method)
                 render.validate_screenshot(path)
 
+    def test_truncated_png_and_bad_filter_after_sample_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "image.png"
+            png(path, lambda x, y: (20, 20, 20) if x < 64 else (180, 180, 180))
+            data = path.read_bytes()
+            path.write_bytes(data[:-12])
+            with self.assertRaises(ValueError):
+                render.validate_screenshot(path)
+            offset = 8
+            rebuilt = bytearray(data[:8])
+            while offset < len(data):
+                length = struct.unpack_from(">I", data, offset)[0]
+                kind = data[offset+4:offset+8]
+                payload = data[offset+8:offset+8+length]
+                if kind == b"IDAT":
+                    pixels = bytearray(zlib.decompress(payload))
+                    pixels[-385] = 5
+                    payload = zlib.compress(pixels)
+                rebuilt.extend(struct.pack(">I", len(payload)) + kind + payload +
+                               struct.pack(">I", zlib.crc32(kind + payload)))
+                offset += 12 + length
+            path.write_bytes(rebuilt)
+            with self.assertRaisesRegex(ValueError, "filter"):
+                render.validate_screenshot(path)
+
+    def test_validation_respects_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "image.png"
+            png(path, lambda x, y: (20, 20, 20) if x < 64 else (180, 180, 180))
+            with patch.object(render.time, "monotonic", side_effect=[0, 0, 0, 0, 0, 2]):
+                with self.assertRaisesRegex(TimeoutError, "validation"):
+                    render.validate_screenshot(path, deadline=1)
+
     def test_invalid_png_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "image.png"
@@ -527,9 +560,6 @@ class RenderTests(unittest.TestCase):
                 return original_wait(marker, expected, deadline)
 
             def capture(args, **kwargs):
-                if simctl_action(args) == "io" and "light-2-" in args[-1]:
-                    # Prior phases have consumed all but 120s of global time.
-                    now[0] = 1000.0 + render.RENDER_SECONDS - 120
                 if simctl_action(args) == "io" and "light-3-" in args[-1]:
                     budget = min(kwargs["timeout"], kwargs["deadline"] - now[0])
                     seen.append(budget)
@@ -537,7 +567,15 @@ class RenderTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired(args, budget)
                 return fake(args, **kwargs)
 
-            with patch.object(render.time, "monotonic", side_effect=lambda: now[0]), patch.object(
+            original_replace = Path.replace
+            def publish(path, target):
+                result = original_replace(path, target)
+                if Path(target).name == "ios-light-2.png":
+                    now[0] = 1000.0 + render.RENDER_SECONDS - 120
+                return result
+
+            with patch.object(Path, "replace", new=publish), patch.object(
+                    render.time, "monotonic", side_effect=lambda: now[0]), patch.object(
                     render, "wait_ready", side_effect=slow_ready), patch.object(render, "run", side_effect=capture):
                 out = Path(directory) / "out"
                 with self.assertRaises(subprocess.TimeoutExpired):
@@ -711,6 +749,18 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(len(installs), 2)
             self.assertEqual(installs[0]["deadline"], installs[1]["deadline"])
             self.assertFalse(any(simctl_action(c) in ("launch", "io") for c in calls))
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_validation_timeout_does_not_publish_or_advance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "validate_screenshot", side_effect=TimeoutError("validation deadline")):
+                with self.assertRaises(TimeoutError):
+                    render.render(out)
+            self.assertEqual(list(out.glob("*.png")), [])
+            self.assertEqual(len(self.requests), 1)
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_black_capture_not_published(self):
