@@ -13,6 +13,7 @@ BUNDLE = "com.medyma.immortalwrtApp"
 RENDER_SECONDS = 540
 READY_SECONDS = 120
 CAPTURE_SECONDS = 120
+RECOVERY_SECONDS = 90
 SESSION_NAME = ".ios-preview-device.json"
 
 
@@ -252,7 +253,7 @@ def request_page(marker, session, tab, appearance):
 
 
 def launch_preview(device, marker, tab, appearance, deadline):
-    """Launch once per gallery. A timed-out process cannot acknowledge a retry."""
+    """Launch a fresh gallery session for one appearance or recovery."""
     for attempt in range(2):
         session = uuid.uuid4().hex
         expected = request_page(marker, session, tab, appearance)
@@ -312,9 +313,15 @@ def render(out=Path("ios-native-pages")):
         run(["xcrun", "simctl", "status_bar", device, "override", "--time", "9:41",
              "--batteryState", "charged", "--batteryLevel", "100"], deadline=deadline)
         for appearance in ("light", "dark"):
+            if appearance == "dark":
+                # The light gallery ends with a native/modal sheet. Do not
+                # deliver a native appearance change into the old hierarchy.
+                # Start a fresh process only after the requested style is set.
+                run(["xcrun", "simctl", "terminate", device, BUNDLE],
+                    timeout=30, deadline=deadline)
             run(["xcrun", "simctl", "ui", device, "appearance", appearance], deadline=deadline)
             for tab in range(7):
-                cold_start = appearance == "light" and tab == 0
+                cold_start = tab == 0
                 # A slow frame acknowledgement must not consume the screenshot
                 # budget. The overall render deadline still caps both phases.
                 ready_started = time.monotonic()
@@ -323,7 +330,18 @@ def render(out=Path("ios-native-pages")):
                     gallery = launch_preview(device, marker, tab, appearance, ready_deadline)
                 else:
                     expected = request_page(marker, gallery, tab, appearance)
-                    wait_ready(marker, expected, ready_deadline)
+                    try:
+                        wait_ready(marker, expected, ready_deadline)
+                    except TimeoutError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        # One bounded process recovery for this page. A fresh
+                        # nonce/session is required; never capture the last UI.
+                        print(f"Readiness timed out for {appearance} page {tab}; "
+                              "relaunching gallery once", flush=True)
+                        recovery_deadline = min(deadline, time.monotonic() + RECOVERY_SECONDS)
+                        gallery = launch_preview(device, marker, tab, appearance, recovery_deadline)
+                        cold_start = True
                 ready_elapsed = time.monotonic() - ready_started
                 capture_deadline = min(deadline, time.monotonic() + CAPTURE_SECONDS)
                 remaining = capture_deadline - time.monotonic()

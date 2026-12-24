@@ -315,10 +315,21 @@ class RenderTests(unittest.TestCase):
             with patch.object(render, "run", side_effect=fake):
                 render.render(out)
             self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
-            self.assertEqual(len([c for c in calls if simctl_action(c) == "launch"]), 1)
+            self.assertEqual(len([c for c in calls if simctl_action(c) == "launch"]), 2)
             self.assertEqual([(r["tab"], r["appearance"]) for r in self.requests],
                              [(t, a) for a in ("light", "dark") for t in range(7)])
-            self.assertEqual(len({r["session"] for r in self.requests}), 1)
+            light_sessions = {r["session"] for r in self.requests if r["appearance"] == "light"}
+            dark_sessions = {r["session"] for r in self.requests if r["appearance"] == "dark"}
+            self.assertEqual(len(light_sessions), 1)
+            self.assertEqual(len(dark_sessions), 1)
+            self.assertTrue(light_sessions.isdisjoint(dark_sessions))
+            terminate = next(i for i, c in enumerate(calls) if simctl_action(c) == "terminate")
+            dark = next(i for i, c in enumerate(calls) if simctl_action(c) == "ui" and c[-1] == "dark")
+            launches = [i for i, c in enumerate(calls) if simctl_action(c) == "launch"]
+            last_light = next(i for i, c in enumerate(calls) if simctl_action(c) == "io" and "light-6-" in c[-1])
+            self.assertLess(last_light, terminate)
+            self.assertLess(terminate, dark)
+            self.assertLess(dark, launches[1])
             self.assertEqual(len({r["nonce"] for r in self.requests}), 14)
             self.assertTrue((out / "ios-light-5.png").exists())
             self.assertTrue((out / "ios-dark-5.png").exists())
@@ -467,7 +478,7 @@ class RenderTests(unittest.TestCase):
                 render.render(Path(directory) / "out")
             self.assertEqual(len(screenshots), 14)
             self.assertTrue(all('deadline' in s for s in screenshots))
-            self.assertEqual([s['timeout'] for s in screenshots], [60] + [45] * 13)
+            self.assertEqual([s['timeout'] for s in screenshots], ([60] + [45] * 6) * 2)
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_slow_page_acknowledgement_does_not_starve_capture(self):
@@ -560,7 +571,7 @@ class RenderTests(unittest.TestCase):
             self.assertEqual([c[1]["timeout"] for c in captures], [45, 60])
             self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
             self.assertEqual(list(out.glob("pending-*.png")), [])
-            self.assertEqual(sum(simctl_action(c) == "launch" for c in calls), 1)
+            self.assertEqual(sum(simctl_action(c) == "launch" for c in calls), 2)
             requests = [r for r in self.requests if r["tab"] == 3 and r["appearance"] == "light"]
             self.assertEqual(len(requests), 2)
             self.assertEqual(requests[0]["session"], requests[1]["session"])
@@ -665,7 +676,7 @@ class RenderTests(unittest.TestCase):
 
             with patch.object(render, "run", side_effect=slow_launch):
                 render.render(Path(directory) / "out")
-            self.assertEqual(len(launches), 2)
+            self.assertEqual(len(launches), 3)
             self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 14)
             self.assertEqual(launches[0]["deadline"], launches[1]["deadline"])
             self.assertEqual(launches[0]["timeout"], 60)
@@ -679,7 +690,7 @@ class RenderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
             with patch.object(render, "run", side_effect=fake), patch.object(
-                    render, "wait_ready", side_effect=[None, TimeoutError()]):
+                    render, "wait_ready", side_effect=[None, TimeoutError(), TimeoutError()]):
                 with self.assertRaises(TimeoutError):
                     render.render(Path(directory) / "out")
             self.assertEqual(sum(simctl_action(c) == "io" for c in calls), 1)
@@ -710,6 +721,89 @@ class RenderTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "black or blank"):
                     render.render(out)
             self.assertEqual(list(out.glob("*.png")), [])
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_stalled_warm_page_relaunches_with_fresh_session_and_nonce(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            original_wait = render.wait_ready
+            failures = []
+
+            def stalled(marker, expected, deadline):
+                if expected["appearance"] == "light" and expected["tab"] == 3 and not failures:
+                    failures.append(expected)
+                    raise TimeoutError("unresponsive gallery")
+                return original_wait(marker, expected, deadline)
+
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "wait_ready", side_effect=stalled):
+                render.render(out)
+            requests = [r for r in self.requests if r["appearance"] == "light" and r["tab"] == 3]
+            self.assertEqual(len(requests), 2)
+            self.assertNotEqual(requests[0]["session"], requests[1]["session"])
+            self.assertNotEqual(requests[0]["nonce"], requests[1]["nonce"])
+            self.assertEqual(self.requests[5]["session"], requests[1]["session"])
+            self.assertEqual(len([c for c in calls if simctl_action(c) == "launch"]), 3)
+            self.assertEqual(len([c for c in calls if simctl_action(c) == "io"]), 14)
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+
+    def test_appearance_change_never_reaches_live_light_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            running = False
+
+            def native_lifecycle(args, **kwargs):
+                nonlocal running
+                action = simctl_action(args)
+                if action == "launch":
+                    running = True
+                elif action == "terminate":
+                    running = False
+                elif action == "ui" and args[-1] == "dark":
+                    if running:
+                        raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=native_lifecycle):
+                render.render(out)
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+
+    def test_failed_light_termination_does_not_switch_appearance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+
+            def stalled_terminate(args, **kwargs):
+                if simctl_action(args) == "terminate":
+                    calls.append(args)
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+
+            with patch.object(render, "run", side_effect=stalled_terminate):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    render.render(out)
+            self.assertFalse(any(simctl_action(c) == "ui" and c[-1] == "dark" for c in calls))
+            self.assertEqual(len(list(out.glob("ios-light-*.png"))), 7)
+            self.assertEqual(list(out.glob("ios-dark-*.png")), [])
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_failed_dark_launch_does_not_publish_light_as_dark(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+
+            def dark_never_ready(marker, expected, deadline):
+                if expected["appearance"] == "dark":
+                    raise TimeoutError("dark gallery not ready")
+
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "wait_ready", side_effect=dark_never_ready):
+                with self.assertRaises(TimeoutError):
+                    render.render(out)
+            self.assertEqual(len(list(out.glob("ios-light-*.png"))), 7)
+            self.assertEqual(list(out.glob("ios-dark-*.png")), [])
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
 
     def test_readiness_timeout_never_captures(self):
