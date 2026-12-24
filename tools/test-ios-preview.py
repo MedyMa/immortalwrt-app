@@ -147,7 +147,12 @@ class PreparationTests(unittest.TestCase):
             self.assertIn("'nonce': config['nonce']", dart)
             self.assertIn("if (tab == 4)", dart)
             self.assertIn("_liveSnapshot.value = snapshot;", dart)
-            self.assertIn("_showDeviceDetails(context, row, DeviceIdentity.fromName(row.name), _liveSnapshot);", dart)
+            # Compare the injected call with the current tile's actual tap handler.
+            # The regular Flutter tests compile the app before preview injection.
+            devices = (TOOLS.parent / "lib/screens/devices.dart").read_text(encoding="utf-8")
+            call = "_showDeviceDetails(context, row, identity)"
+            self.assertIn(f"onTap: () => {call},", devices)
+            self.assertIn(f"{call};", dart)
             self.assertIn("if (tab == 5)", dart)
             self.assertIn("scroll!.position.jumpTo", dart)
             self.assertIn("if (tab == 6)", dart)

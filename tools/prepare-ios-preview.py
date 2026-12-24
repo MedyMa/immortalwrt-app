@@ -108,7 +108,8 @@ DART_LOADER = """  Future<void> _loadPreview() async {
       await WidgetsBinding.instance.endOfFrame;
     } else if (tab == 4) {
       final row = _DeviceIndex.of(snapshot).rows.first;
-      _showDeviceDetails(context, row, DeviceIdentity.fromName(row.name), _liveSnapshot);
+      final identity = DeviceIdentity.fromName(row.name);
+      _showDeviceDetails(context, row, identity);
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await WidgetsBinding.instance.endOfFrame;
     } else if (tab == 6) {
