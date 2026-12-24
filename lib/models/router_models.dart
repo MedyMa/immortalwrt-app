@@ -22,15 +22,13 @@ class TrafficClient {
   final String name;
   final int bytes;
 
-  factory TrafficClient.fromJson(Object? value) {
+  static TrafficClient? tryParse(Object? value) {
     final json = _map(value);
-    final ip = '${json['ip'] ?? ''}';
+    final ip = json['ip'];
+    final bytes = _counter(json['bytes']);
+    if (ip is! String || ip.isEmpty || bytes == null) return null;
     final name = '${json['name'] ?? ''}';
-    return TrafficClient(
-      ip: ip,
-      name: name.isEmpty ? ip : name,
-      bytes: _number(json['bytes']),
-    );
+    return TrafficClient(ip: ip, name: name.isEmpty ? ip : name, bytes: bytes);
   }
 }
 
@@ -158,14 +156,29 @@ class TrafficApp {
 }
 
 class TrafficSummary {
-  factory TrafficSummary.fromHourly(Object? value, {DateTime? now}) {
-    final end = now ?? DateTime.now();
+  factory TrafficSummary.fromHourly(
+    Object? value, {
+    DateTime? now,
+    Duration? routerUtcOffset,
+  }) {
+    final collected = now ?? DateTime.now();
+    // Hour labels are router wall time. Compare wall times on the same scale
+    // without applying the phone's time zone or DST rules to a router label.
+    final end = collected.toUtc().add(
+      routerUtcOffset ?? collected.timeZoneOffset,
+    );
     final cutoff = end.subtract(const Duration(hours: 24));
     // A completed hour and the current partial hour may share a label.
     // The router reports separate increments, so keep both.
     final hours = _list(_map(value)['hours']).map(_map).where((hour) {
-      final at = DateTime.tryParse('${hour['hour']}:00:00');
-      return at != null && !at.isBefore(cutoff) && !at.isAfter(end);
+      final label = hour['hour'];
+      if (label is! String || label.length != 13) return false;
+      final at = DateTime.tryParse('$label:00:00Z');
+      // DateTime.parse normalizes out-of-range components into another hour.
+      return at != null &&
+          at.toIso8601String().startsWith(label) &&
+          !at.isBefore(cutoff) &&
+          !at.isAfter(end);
     }).toList();
     final clients = <String, int>{};
     var completeClients = hours.isNotEmpty;
@@ -225,7 +238,7 @@ class TrafficSummary {
     final sorted = apps.values.toList()
       ..sort((a, b) => b.bytes.compareTo(a.bytes));
     return TrafficSummary(
-      collectedAt: end,
+      collectedAt: collected,
       version: '',
       headlineDown: completeWan ? wanDown : attributedDown,
       headlineUp: completeWan ? wanUp : attributedUp,
@@ -281,31 +294,49 @@ class TrafficSummary {
     return headlineDown + headlineUp - attributedDown - attributedUp;
   }
 
+  static TrafficSummary? tryFromSnapshot(Map<String, dynamic> json) {
+    final summary = TrafficSummary.fromJson(json);
+    // getSummary publishes a placeholder before the first collection round.
+    // Older collectors can omit the timestamp and round count entirely.
+    if (json.containsKey('collected_at') && summary.collectedAt == null) {
+      return null;
+    }
+    if (!summary.hasWanTotals) {
+      if (!_hasTotals(_map(json['totals']))) return null;
+      if (json['rounds'] == 0 &&
+          summary.attributedDown == 0 &&
+          summary.attributedUp == 0) {
+        return null;
+      }
+    }
+    return summary;
+  }
+
   factory TrafficSummary.fromJson(Object? value) {
     final json = _map(value);
     final totals = _map(json['totals']);
     final iface = _map(json['iface']);
     final hasWanTotals = _hasTotals(iface);
     final epoch = _counter(json['collected_at']) ?? 0;
+    final down = _counter(totals['down']) ?? 0;
+    final up = _counter(totals['up']) ?? 0;
     return TrafficSummary(
       collectedAt: epoch > 0 && epoch <= 8640000000000
           ? DateTime.fromMillisecondsSinceEpoch(epoch * 1000)
           : null,
       version: '${json['version'] ?? ''}',
-      headlineDown: hasWanTotals
-          ? _number(iface['down'])
-          : _number(totals['down']),
-      headlineUp: hasWanTotals ? _number(iface['up']) : _number(totals['up']),
+      headlineDown: hasWanTotals ? iface['down'] as int : down,
+      headlineUp: hasWanTotals ? iface['up'] as int : up,
       headlineSource: hasWanTotals ? '${iface['dev'] ?? 'WAN'}' : '已归属流量',
       hasWanTotals: hasWanTotals,
-      attributedDown: _number(totals['down']),
-      attributedUp: _number(totals['up']),
+      attributedDown: down,
+      attributedUp: up,
       clientCount: _counter(totals['client_count']) ?? 0,
       clientBytes: _counter(totals['client_bytes']),
       routerBytes: _counter(totals['router']),
       clients: _list(
         json['clients'],
-      ).map(TrafficClient.fromJson).where((c) => c.ip.isNotEmpty).toList(),
+      ).map(TrafficClient.tryParse).whereType<TrafficClient>().toList(),
       apps: _list(
         json['apps'],
       ).map(TrafficApp.fromJson).where((a) => a.name.isNotEmpty).toList(),

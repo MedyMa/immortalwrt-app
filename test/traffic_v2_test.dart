@@ -13,6 +13,32 @@ void main() {
   Map<String, dynamic> sample(String key) => Map.from(fixture[key] as Map);
   final now = DateTime(2026, 10, 2, 13, 30);
 
+  test('invalid hour labels cannot roll into valid reporting hours', () {
+    final result = TrafficSummary.fromHourly({
+      'hours': [
+        for (final hour in ['2026-10-02T00', '2026-10-01T24', '2026-09-32T00'])
+          {
+            'hour': hour,
+            'iface': {'down': 100, 'up': 50},
+          },
+      ],
+    }, now: now);
+    expect(result.bucketCount, 1);
+    expect(result.headlineDown, 100);
+  });
+
+  test('invalid client counters do not create fake device traffic', () {
+    final result = TrafficSummary.fromJson({
+      'clients': [
+        for (final bytes in [null, -1, 1.5, 1 << 53])
+          {'ip': '192.0.2.1', 'bytes': bytes},
+        {'ip': '192.0.2.2', 'bytes': 0},
+      ],
+    });
+    expect(result.clients.single.ip, '192.0.2.2');
+    expect(result.clients.single.bytes, 0);
+  });
+
   test('Traffic 1.1.7-r2 keeps raw hourly archive and legacy meter', () {
     final old =
         jsonDecode(File('test/fixtures/traffic-1.1.7.json').readAsStringSync())

@@ -66,6 +66,7 @@ class RouterApi {
   String? _session;
   DateTime? _lastSessionActivity;
   Duration? _sessionIdleTimeout;
+  Duration? _routerUtcOffset;
   int _nextId = 1;
 
   static Uri validateUrl(String raw) {
@@ -180,6 +181,23 @@ class RouterApi {
     final seconds = timeout is int && timeout >= 0 ? timeout : 300;
     _sessionIdleTimeout = seconds == 0 ? null : Duration(seconds: seconds);
     _lastSessionActivity = _clock();
+  }
+
+  // procd reports localtime as epoch + UTC offset. Pair it with the concurrent
+  // metrics sample, never the phone clock or a cached response.
+  void _updateRouterOffset(Object? localTime, int? epoch) {
+    if (localTime is! int || localTime <= 0 || epoch == null || epoch <= 0) {
+      return;
+    }
+    final delta = localTime - epoch;
+    // Round to the nearest quarter hour, allowing for RPC scheduling skew.
+    const step = 15 * Duration.secondsPerMinute;
+    final seconds = (delta / step).round() * step;
+    if ((seconds - delta).abs() <= 30 &&
+        seconds >= -12 * Duration.secondsPerHour &&
+        seconds <= 14 * Duration.secondsPerHour) {
+      _routerUtcOffset = Duration(seconds: seconds);
+    }
   }
 
   Future<Map<String, dynamic>> _readHistory(int hours) async {
@@ -404,14 +422,20 @@ class RouterApi {
     final liveData = data('live');
     final seriesData = data('series');
     final windowData = data('window');
+    final systemData = data('system');
+    final metricsData = data('metrics');
+    final serverEpoch = int.tryParse('${metricsData?['sampled_at']}');
+    _updateRouterOffset(systemData?['localtime'], serverEpoch);
     final historyTime = _clock();
     final history = windowData == null
         ? previous?.trafficWindow
-        : TrafficSummary.fromHourly(windowData, now: historyTime);
+        : TrafficSummary.fromHourly(
+            windowData,
+            now: historyTime,
+            routerUtcOffset: _routerUtcOffset,
+          );
     final wifiData = data('wifi');
     final wifiHistoryData = data('wifiHistory');
-    final systemData = data('system');
-    final metricsData = data('metrics');
     final sfpData = data('sfp');
     final firstCpu = metricsData == null
         ? null
@@ -435,7 +459,7 @@ class RouterApi {
       fetchedAt: DateTime.now(),
       summary: summaryData == null
           ? previous?.summary
-          : TrafficSummary.fromJson(summaryData),
+          : TrafficSummary.tryFromSnapshot(summaryData),
       trafficWindow: history?.bucketCount == 0 ? null : history,
       windowError: error('window'),
       live: liveData == null ? previous?.live : LiveRate.fromJson(liveData),
@@ -482,7 +506,7 @@ class RouterApi {
       temperatures: byKey.containsKey('metrics')
           ? RouterTemperature.parseAll(
               metricsData?['temperatures'],
-              serverEpoch: int.tryParse('${metricsData?['sampled_at']}'),
+              serverEpoch: serverEpoch,
               receivedAt: DateTime.now(),
             )
           : previous?.temperatures ?? const [],

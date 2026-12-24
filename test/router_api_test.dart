@@ -8,6 +8,52 @@ import 'package:immortalwrt_app/models/router_models.dart';
 import 'package:immortalwrt_app/services/router_api.dart';
 
 void main() {
+  test(
+    'startup snapshots are unavailable until counters are measured',
+    () async {
+      var summary = <String, dynamic>{
+        'collected_at': 0,
+        'rounds': 0,
+        'interval': 0,
+        'totals': {'down': 0, 'up': 0},
+      };
+      final api = RouterApi(
+        Uri.parse('https://router.example.com'),
+        client: MockClient((request) async {
+          final params = (jsonDecode(request.body) as Map)['params'] as List;
+          final data = switch (params[2]) {
+            'login' => {'ubus_rpc_session': 's'},
+            'getSummary' => summary,
+            _ => {},
+          };
+          return http.Response(
+            jsonEncode({
+              'result': [0, data],
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      await api.login('u', 'p');
+      Future<RouterSnapshot> read([RouterSnapshot? previous]) =>
+          api.fetch(section: RouterSection.devices, previous: previous);
+      expect((await read()).summary, isNull);
+      summary = {...summary, 'collected_at': 1800000000, 'interval': 10};
+      expect((await read()).summary, isNull);
+      summary['rounds'] = 1;
+      final idle = await read();
+      expect(idle.summary?.headlineDown, 0);
+      summary['totals'] = {'down': -1, 'up': 20};
+      expect((await read(idle)).summary, isNull);
+      summary['iface'] = {'down': 90, 'up': 12};
+      final valid = await read();
+      expect(valid.summary?.headlineDown, 90);
+      summary = {};
+      expect((await read(valid)).summary, isNull);
+    },
+  );
+
   for (final broken in [false, true]) {
     test(
       'history chunks preserve UTF-8 and reject missing bytes: $broken',
@@ -86,6 +132,12 @@ void main() {
               200,
             );
           }
+          if (p[2] == 'getSummary') {
+            return http.Response(
+              '{"result":[0,{"totals":{"down":8,"up":2}}]}',
+              200,
+            );
+          }
           if (p[1] == 'network.interface') {
             return http.Response(
               jsonEncode({
@@ -142,6 +194,12 @@ void main() {
           if (p[2] == 'login') {
             return http.Response(
               '{"result":[0,{"ubus_rpc_session":"s"}]}',
+              200,
+            );
+          }
+          if (p[2] == 'getSummary') {
+            return http.Response(
+              '{"result":[0,{"totals":{"down":8,"up":2}}]}',
               200,
             );
           }

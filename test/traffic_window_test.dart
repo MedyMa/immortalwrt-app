@@ -6,6 +6,73 @@ import 'package:immortalwrt_app/models/router_models.dart';
 import 'package:immortalwrt_app/services/router_api.dart';
 
 void main() {
+  for (final minutes in [480, -210, 345, 0]) {
+    test(
+      'hourly labels use router time (UTC offset $minutes min), rates use epoch',
+      () async {
+        final now = DateTime.utc(2026, 10, 2, 3, 30);
+        final epoch = now.millisecondsSinceEpoch ~/ 1000;
+        final wall = now.add(Duration(minutes: minutes));
+        final hours = [
+          for (final (age, bytes) in [(25, 700), (0, 120), (-1, 300)])
+            {
+              'hour': wall
+                  .subtract(Duration(hours: age))
+                  .toIso8601String()
+                  .substring(0, 13),
+              'iface': {'down': bytes, 'up': 0},
+            },
+        ];
+        var localTime = epoch + minutes * 60 - 2;
+        final api = RouterApi(
+          Uri.parse('https://router.example.com'),
+          clock: () => now,
+          client: MockClient((request) async {
+            final method = jsonDecode(request.body)['params'][2];
+            final data = switch (method) {
+              'login' => {'ubus_rpc_session': 's'},
+              'info' => {'localtime': localTime},
+              'getSystemMetrics' => {'sampled_at': '$epoch'},
+              'getHourly' => {'hours': hours},
+              'getSeries' => {
+                'range': '24h',
+                'interval': 60,
+                'points': [
+                  [epoch - 60, 120, 0],
+                  [epoch - 90000, 600, 0],
+                ],
+              },
+              _ => {},
+            };
+            return http.Response(
+              jsonEncode({
+                'result': method == 'getHourlyChunk' ? [4] : [0, data],
+              }),
+              200,
+            );
+          }),
+        );
+        addTearDown(api.close);
+        await api.login('u', 'p');
+        final overview = await api.fetch(section: RouterSection.overview);
+        final history = await api.fetch(
+          section: RouterSection.traffic,
+          previous: overview,
+        );
+        expect(history.trafficWindow?.headlineDown, 120);
+        expect(history.trafficWindow?.collectedAt, now);
+        expect(history.series?.points.single.downBytesPerSecond, 2);
+        // An implausible pair cannot overwrite a known router offset.
+        for (final invalid in [epoch + 3600 + 90, epoch - 15 * 3600]) {
+          localTime = invalid;
+          await api.fetch(section: RouterSection.overview);
+          final retry = await api.fetch(section: RouterSection.traffic);
+          expect(retry.trafficWindow?.headlineDown, 120);
+        }
+      },
+    );
+  }
+
   test('24-hour aggregation excludes stale buckets and sorts apps', () {
     final result = TrafficSummary.fromHourly({
       'hours': [
