@@ -187,6 +187,43 @@ void main() {
     expect(plot.timeLabel(4, 4), '16:30');
   });
 
+  test(
+    'radio plots share observed span but break missing metrics separately',
+    () {
+      final end = DateTime.utc(2026, 12, 26, 8, 30);
+      final t = end.millisecondsSinceEpoch ~/ 1000;
+      final history = WifiHistory.fromJson({
+        'interval': 300,
+        'points': [
+          [t - 90000, 'a', 0, 0, 0, 0],
+          [t - 1200, 'b', 0, 0, 0, 0],
+          [t, 'a', 0, 0, 2, 4],
+          [t - 1200, 'a', 125000, 0, 1, 2],
+          [t - 900, 'a', 0, 0, 100, 100],
+          [t - 900, 'a', 0, 0, null, 3],
+          [t + 1, 'a', 0, 0, 100, 100],
+        ],
+      }, routerUtcOffset: const Duration(hours: 8));
+      final points = history.forRadio('a', end);
+      final quality = TrafficPlot.fromWifi(history, points, quality: true)!;
+      final activity = TrafficPlot.fromWifi(history, points, quality: false)!;
+      expect(quality.timeLabel(0, 4), '16:10');
+      expect(quality.timeLabel(4, 4), '16:30');
+      expect(quality.ticks.first, '4');
+      expect(quality.download.map((run) => run.length), [2, 2]);
+      expect(quality.upload.map((run) => run.length), [8, 2]);
+      expect(activity.ticks.first, '1');
+      expect(activity.download.first[1], 0);
+      expect(activity.download.last.first, 1);
+      expect(
+        TrafficPlot.fromWifi(history, [
+          points.first,
+        ], quality: false)!.download.single.first,
+        0.5,
+      );
+    },
+  );
+
   test('Short history expands to the available window and uses both rates', () {
     final plot = TrafficPlot.fromSeries(
       TrafficSeries.fromJson({

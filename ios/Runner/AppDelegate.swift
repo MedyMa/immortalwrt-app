@@ -110,10 +110,10 @@ private final class TrafficCanvas: UIView {
     guard let data = args as? [String: Any],
           let down = curves(data["down"]),
           let up = curves(data["up"]),
-          let blue = data["blue"] as? NSNumber,
-          let violet = data["violet"] as? NSNumber,
+          let firstColor = data["firstColor"] as? NSNumber,
+          let secondColor = data["secondColor"] as? NSNumber,
           let width = data["width"] as? NSNumber, width.doubleValue > 0 else { return false }
-    lines = [(color(blue), down), (color(violet), up)]
+    lines = [(color(firstColor), down), (color(secondColor), up)]
     lineWidth = CGFloat(width.doubleValue)
     setNeedsDisplay()
     return true

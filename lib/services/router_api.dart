@@ -475,7 +475,10 @@ class RouterApi {
           : WifiRadio.parseAll(wifiData),
       wifiHistory: wifiHistoryData == null
           ? previous?.wifiHistory
-          : WifiHistory.fromJson(wifiHistoryData),
+          : WifiHistory.fromJson(
+              wifiHistoryData,
+              routerUtcOffset: _routerUtcOffset,
+            ),
       wifiHistoryFetchedAt: byKey.containsKey('wifiHistory')
           ? DateTime.now()
           : previous?.wifiHistoryFetchedAt,
@@ -489,6 +492,9 @@ class RouterApi {
       localAddresses: byKey.containsKey('interfaces')
           ? RouterAddresses.parseAll(data('interfaces'))
           : previous?.localAddresses ?? const [],
+      broadcastAddresses: byKey.containsKey('interfaces')
+          ? RouterAddresses.broadcasts(data('interfaces'))
+          : previous?.broadcastAddresses ?? const [],
       localAddressesError: byKey.containsKey('interfaces')
           ? error('interfaces')
           : previous?.localAddressesError,

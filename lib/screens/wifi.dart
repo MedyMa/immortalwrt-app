@@ -9,6 +9,31 @@ class _Wifi extends StatefulWidget {
 
 class _WifiState extends State<_Wifi> {
   String? _selected;
+  WifiHistory? _history;
+  String? _chartRadio;
+  WifiPoint? _lastPoint;
+  TrafficPlot? _quality, _activity;
+
+  void _updateCharts(String? radio) {
+    final history = widget.snapshot.wifiHistory;
+    // Status polls are more frequent than history reads. Reuse the paths
+    // until the actual history changes or the user selects another band.
+    if (history == _history && radio == _chartRadio) return;
+    _history = history;
+    _chartRadio = radio;
+    if (history == null || radio == null) {
+      _lastPoint = null;
+      _quality = _activity = null;
+      return;
+    }
+    final points = history.forRadio(
+      radio,
+      widget.snapshot.wifiHistoryFetchedAt ?? DateTime.now(),
+    );
+    _lastPoint = points.lastOrNull;
+    _quality = TrafficPlot.fromWifi(history, points, quality: true);
+    _activity = TrafficPlot.fromWifi(history, points, quality: false);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -17,21 +42,15 @@ class _WifiState extends State<_Wifi> {
         radios.where((r) => r.name == _selected).firstOrNull ??
         radios.where((r) => r.band == '5g').firstOrNull ??
         radios.firstOrNull;
-    final points =
-        widget.snapshot.wifiHistory?.points
-            .where((p) => p.radio == radio?.name)
-            .toList(growable: false) ??
-        const <WifiPoint>[];
-    final lastPoint = points.lastOrNull;
+    _updateCharts(radio?.name);
+    final lastPoint = _lastPoint;
     final latest =
         lastPoint != null &&
             DateTime.now().difference(lastPoint.at) < const Duration(minutes: 3)
         ? lastPoint
         : null;
     final active = radios.where((r) => r.up).length;
-    final quality = points.any(
-      (p) => p.txFailurePercent != null || p.rxCrcPercent != null,
-    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -156,12 +175,8 @@ class _WifiState extends State<_Wifi> {
                   trail: '最近 24 小时',
                   padding: EdgeInsets.zero,
                 ),
-                if (quality)
-                  _WifiChart(
-                    points: points,
-                    quality: true,
-                    interval: widget.snapshot.wifiHistory?.interval ?? 300,
-                  )
+                if (_quality != null)
+                  _HistoryChart(_quality!)
                 else
                   _ChartEmpty('暂无质量历史'),
                 const SizedBox(height: 9),
@@ -179,12 +194,8 @@ class _WifiState extends State<_Wifi> {
                   trail: '最近 24 小时',
                   padding: EdgeInsets.zero,
                 ),
-                if (points.isNotEmpty)
-                  _WifiChart(
-                    points: points,
-                    quality: false,
-                    interval: widget.snapshot.wifiHistory?.interval ?? 300,
-                  )
+                if (_activity != null)
+                  _HistoryChart(_activity!)
                 else
                   _ChartEmpty('暂无活动历史'),
                 const SizedBox(height: 9),
@@ -309,115 +320,4 @@ class _WifiLegend extends StatelessWidget {
       Text(label, style: const TextStyle(fontSize: 12)),
     ],
   );
-}
-
-class _WifiChart extends StatelessWidget {
-  const _WifiChart({
-    required this.points,
-    required this.quality,
-    required this.interval,
-  });
-  final List<WifiPoint> points;
-  final bool quality;
-  final int interval;
-  @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      SizedBox(
-        height: 140,
-        width: double.infinity,
-        child: CustomPaint(
-          painter: _WifiPainter(points, quality, interval, _borderOf(context)),
-        ),
-      ),
-      const SizedBox(height: 7),
-      Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text('24 小时前', style: _bodyStyle(context)),
-          Text('现在', style: _bodyStyle(context)),
-        ],
-      ),
-    ],
-  );
-}
-
-class _WifiPainter extends CustomPainter {
-  const _WifiPainter(this.points, this.quality, this.interval, this.gridColor);
-  final List<WifiPoint> points;
-  final bool quality;
-  final int interval;
-  final Color gridColor;
-  @override
-  void paint(Canvas canvas, Size size) {
-    final grid = Paint()
-      ..color = gridColor
-      ..strokeWidth = 1;
-    for (var i = 1; i <= 3; i++) {
-      final y = size.height * i / 4;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
-    }
-    if (points.isEmpty) return;
-    final latest = points.last.at.millisecondsSinceEpoch.toDouble();
-    final start = latest - const Duration(hours: 24).inMilliseconds;
-    final maxValue = quality
-        ? 100.0
-        : points.fold<double>(
-            1,
-            (max, point) => math.max(
-              max,
-              math.max(point.downBytesPerSecond, point.upBytesPerSecond),
-            ),
-          );
-    void line(double? Function(WifiPoint) getValue, Color color) {
-      final path = Path();
-      WifiPoint? previous;
-      for (final point in points) {
-        final value = getValue(point);
-        if (value == null || point.at.millisecondsSinceEpoch < start) {
-          previous = null;
-          continue;
-        }
-        final x =
-            ((point.at.millisecondsSinceEpoch - start) /
-                    (latest - start) *
-                    size.width)
-                .clamp(0.0, size.width);
-        final y = size.height - (value / maxValue).clamp(0, 1) * size.height;
-        if (previous == null ||
-            point.at.difference(previous.at) >
-                Duration(seconds: interval * 2)) {
-          path.moveTo(x, y);
-          canvas.drawCircle(Offset(x, y), 2, Paint()..color = color);
-        } else {
-          path.lineTo(x, y);
-        }
-        previous = point;
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = color
-          ..strokeWidth = 2
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-    }
-
-    if (quality) {
-      line((point) => point.txFailurePercent, _blue);
-      line((point) => point.rxCrcPercent, _amber);
-    } else {
-      line((point) => point.downBytesPerSecond, _blue);
-      line((point) => point.upBytesPerSecond, _violet);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _WifiPainter oldDelegate) =>
-      oldDelegate.points != points ||
-      oldDelegate.quality != quality ||
-      oldDelegate.interval != interval ||
-      oldDelegate.gridColor != gridColor;
 }

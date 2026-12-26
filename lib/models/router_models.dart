@@ -1,3 +1,4 @@
+import 'dart:io' show InternetAddress, InternetAddressType;
 import 'dart:math' as math;
 
 import 'npu_status.dart';
@@ -7,8 +8,13 @@ export 'npu_status.dart';
 int _number(Object? value) =>
     value is num ? value.toInt() : int.tryParse('$value') ?? 0;
 
-Map<String, dynamic> _map(Object? value) =>
-    value is Map ? value.map((key, item) => MapEntry('$key', item)) : const {};
+// Parsers only read these maps. JSON already has string keys, so avoid
+// duplicating every app, client and hourly record during a refresh.
+Map<String, dynamic> _map(Object? value) => value is Map<String, dynamic>
+    ? value
+    : value is Map
+    ? value.map((key, item) => MapEntry('$key', item))
+    : const {};
 
 List<dynamic> _list(Object? value) => value is List ? value : const [];
 
@@ -33,10 +39,18 @@ class TrafficClient {
 }
 
 class DhcpDevice {
-  const DhcpDevice({required this.ip, required this.name, required this.mac});
+  const DhcpDevice({
+    required this.ip,
+    required this.name,
+    required this.mac,
+    this.leaseIndex,
+  });
   final String ip;
   final String name;
   final String mac;
+  // Only meaningful within one getDHCPLeases response. A DHCPv6 lease can
+  // list several addresses without exposing a hardware address.
+  final int? leaseIndex;
 
   static List<DhcpDevice> parseAll(Object? value) {
     final json = _map(value);
@@ -51,6 +65,7 @@ class DhcpDevice {
         if (item['ip6addr'] is String) item['ip6addr'] as String,
         ..._list(item['ip6addrs']).whereType<String>(),
       }.map((ip) => ip.split('/').first).where((ip) => ip.isNotEmpty).toSet();
+      final leaseIndex = result.length;
       for (final ip in addresses) {
         final hostname = '${item['hostname'] ?? ''}';
         result.add(
@@ -58,6 +73,7 @@ class DhcpDevice {
             ip: ip,
             name: hostname.isEmpty || hostname == '*' ? ip : hostname,
             mac: '${item['macaddr'] ?? ''}',
+            leaseIndex: addresses.length > 1 ? leaseIndex : null,
           ),
         );
       }
@@ -68,6 +84,38 @@ class DhcpDevice {
 
 /// Exact, currently assigned router addresses; delegated prefixes are not IPs.
 abstract final class RouterAddresses {
+  // Derive directed broadcasts from the actual connected subnets. A .255
+  // address may be a client on a /23, and /31 and /32 have no broadcast.
+  static List<String> broadcasts(Object? value) {
+    final result = <String>{};
+    for (final raw in _list(_map(value)['interface'])) {
+      final item = _map(raw);
+      if (item['up'] != true) continue;
+      for (final entry in _list(item['ipv4-address'])) {
+        final address = _map(entry);
+        final parts = '${address['address']}'.split('/');
+        final ip = InternetAddress.tryParse(parts.first);
+        final prefix = int.tryParse(
+          '${address['mask'] ?? (parts.length == 2 ? parts.last : '')}',
+        );
+        if (ip == null ||
+            ip.type != InternetAddressType.IPv4 ||
+            prefix == null ||
+            prefix < 1 ||
+            prefix > 30) {
+          continue;
+        }
+        final hostBits = (1 << (32 - prefix)) - 1;
+        final bytes = ip.rawAddress.toList();
+        for (var i = 0; i < 4; i++) {
+          bytes[3 - i] |= (hostBits >> (8 * i)) & 255;
+        }
+        result.add(bytes.join('.'));
+      }
+    }
+    return result.toList();
+  }
+
   static List<String> parseAll(Object? value) {
     final addresses = <String>{};
     void add(Object? value) {
@@ -557,29 +605,54 @@ class WifiPoint {
 }
 
 class WifiHistory {
-  const WifiHistory({required this.interval, required this.points});
+  const WifiHistory({
+    required this.interval,
+    required this.points,
+    this.routerUtcOffset,
+  });
   final int interval;
   final List<WifiPoint> points;
+  final Duration? routerUtcOffset;
+
+  // Keep both charts on the same timeline. A repeated timestamp is one
+  // observation for this radio, even if the router clock moved backwards.
+  List<WifiPoint> forRadio(String radio, DateTime asOf) {
+    final cutoff = asOf.subtract(const Duration(hours: 24));
+    final samples = <int, WifiPoint>{};
+    for (final p in points) {
+      if (p.radio != radio || p.at.isBefore(cutoff) || p.at.isAfter(asOf)) {
+        continue;
+      }
+      samples[p.at.microsecondsSinceEpoch] = p;
+    }
+    return samples.values.toList()..sort((a, b) => a.at.compareTo(b.at));
+  }
 
   static double? _percent(Object? raw) {
-    if (raw is! num || raw < 0 || raw > 100) return null;
+    if (raw is! num || !raw.isFinite || raw < 0 || raw > 100) return null;
     return raw.toDouble();
   }
 
-  factory WifiHistory.fromJson(Object? value) {
+  factory WifiHistory.fromJson(Object? value, {Duration? routerUtcOffset}) {
     final json = _map(value);
     final interval = _number(json['interval']);
     final points = <WifiPoint>[];
     for (final raw in _list(json['points'])) {
       if (raw is! List || raw.length != 6) continue;
-      final epoch = _number(raw[0]);
-      final radio = '${raw[1]}';
+      final epoch = raw[0] is String
+          ? int.tryParse(raw[0] as String) ?? 0
+          : _counter(raw[0]) ?? 0;
+      final radio = raw[1];
       final down = raw[2];
       final up = raw[3];
       if (epoch <= 0 ||
+          epoch > 8640000000000 ||
+          radio is! String ||
           radio.isEmpty ||
           down is! num ||
           up is! num ||
+          !down.isFinite ||
+          !up.isFinite ||
           down < 0 ||
           up < 0) {
         continue;
@@ -595,7 +668,11 @@ class WifiHistory {
         ),
       );
     }
-    return WifiHistory(interval: interval > 0 ? interval : 60, points: points);
+    return WifiHistory(
+      interval: interval > 0 ? interval : 60,
+      points: points,
+      routerUtcOffset: routerUtcOffset,
+    );
   }
 }
 
@@ -793,6 +870,7 @@ class RouterSnapshot {
     this.hostHints = const [],
     this.hostHintsError,
     this.localAddresses = const [],
+    this.broadcastAddresses = const [],
     this.localAddressesError,
     this.uptimeSeconds,
     this.memory,
@@ -831,6 +909,7 @@ class RouterSnapshot {
   final List<HostHint> hostHints;
   final String? hostHintsError;
   final List<String> localAddresses;
+  final List<String> broadcastAddresses;
   final String? localAddressesError;
   final int? uptimeSeconds;
   final RouterMemory? memory;

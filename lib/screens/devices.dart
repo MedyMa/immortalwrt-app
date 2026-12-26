@@ -4,14 +4,17 @@ part of '../main.dart';
 // 设备
 // ---------------------------------------------------------------------------
 
-typedef _DeviceRow = DeviceGroup;
+typedef _DeviceRow = DeviceRecord;
 
 class _DeviceIndex {
   const _DeviceIndex({required this.rows});
-  final List<DeviceGroup> rows;
-  factory _DeviceIndex.of(RouterSnapshot snapshot) => _DeviceIndex(
-    rows: DeviceGroup.fromRecords(DeviceRecord.fromSnapshot(snapshot)),
-  );
+  final List<DeviceRecord> rows;
+  // The list and overview may rebuild several times for the same snapshot.
+  // A weak key lets the entire index go with the old router snapshot.
+  static var _cache = Expando<_DeviceIndex>();
+  static void releaseCache() => _cache = Expando<_DeviceIndex>();
+  factory _DeviceIndex.of(RouterSnapshot snapshot) => _cache[snapshot] ??=
+      _DeviceIndex(rows: DeviceRecord.fromSnapshot(snapshot));
 }
 
 class _Devices extends StatelessWidget {

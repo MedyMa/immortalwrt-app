@@ -178,6 +178,28 @@ void main() {
 
   const mac = '02:11:22:33:44:55';
   const v6 = '240e:1234::1';
+  test(
+    'a MAC-only hint can name an existing device but cannot create a new one',
+    () {
+      final rows = DeviceRecord.fromSnapshot(
+        RouterSnapshot(
+          fetchedAt: DateTime.now(),
+          dhcpDevices: const [DhcpDevice(ip: v6, name: '*', mac: mac)],
+          hostHints: const [
+            HostHint(mac: mac, name: 'Studio', addresses: []),
+            HostHint(
+              mac: '02:11:22:33:44:66',
+              name: 'Studio',
+              addresses: ['fd00::42'],
+            ),
+          ],
+        ),
+      );
+      expect(rows.single.name, 'Studio');
+      expect(rows.single.addresses, [v6]);
+      expect(rows.single.hasHint, isTrue);
+    },
+  );
   test('MAC evidence merges dual stack and adds each IP traffic once', () {
     final rows = DeviceRecord.fromSnapshot(
       RouterSnapshot(
@@ -253,4 +275,107 @@ void main() {
     expect(leases.map((l) => l.ip), [v6, 'fd00::1', 'fd00::2']);
     expect(leases.last.mac, isEmpty);
   });
+
+  test('same labels stay separate while aliases and broadcasts count once', () {
+    final broadcasts = RouterAddresses.broadcasts({
+      'interface': [
+        {
+          'up': true,
+          'ipv4-address': [
+            {'address': '192.168.2.1', 'mask': 24},
+            {'address': '10.0.0.1/23'},
+            {'address': '10.1.0.254', 'mask': 31},
+          ],
+        },
+      ],
+    });
+    expect(broadcasts, ['192.168.2.255', '10.0.1.255']);
+    final rows = DeviceRecord.fromSnapshot(
+      RouterSnapshot(
+        fetchedAt: DateTime.now(),
+        broadcastAddresses: broadcasts,
+        dhcpDevices: const [
+          DhcpDevice(ip: '10.0.0.255', name: 'phone', mac: mac),
+          DhcpDevice(ip: '10.1.0.255', name: 'phone', mac: '02:11:22:33:44:66'),
+        ],
+        summary: TrafficSummary.fromJson({
+          'clients': [
+            {'ip': '::ffff:10.0.0.255', 'bytes': 15},
+            {'ip': '10.0.0.255', 'bytes': 20},
+            {'ip': '10.1.0.255', 'bytes': 30},
+            {'ip': '192.168.2.255', 'bytes': 100},
+            {'ip': 'ff02::1', 'bytes': 100},
+          ],
+        }),
+      ),
+    );
+    expect(rows.map((r) => r.bytes), [20, 30]);
+    expect(rows.first.addresses, ['10.0.0.255']);
+  });
+
+  test(
+    'conflicting owners cannot bridge a lease or duplicate its counters',
+    () {
+      final rows = DeviceRecord.fromSnapshot(
+        RouterSnapshot(
+          fetchedAt: DateTime.now(),
+          dhcpDevices: DhcpDevice.parseAll({
+            'dhcp6_leases': [
+              {
+                'ip6addrs': [v6, 'fd00::1'],
+                'hostname': 'phone',
+              },
+            ],
+          }),
+          hostHints: const [
+            HostHint(mac: mac, name: 'one', addresses: [v6]),
+            HostHint(
+              mac: '02:11:22:33:44:66',
+              name: 'two',
+              addresses: [v6, 'fd00::1'],
+            ),
+          ],
+          summary: TrafficSummary.fromJson({
+            'clients': [
+              {'ip': v6, 'bytes': 42},
+            ],
+          }),
+        ),
+      );
+      expect(rows, hasLength(2));
+      expect(rows.first.mac, isEmpty);
+      expect(rows.first.bytes, 42);
+      expect(rows.last.bytes, isNull);
+    },
+  );
+
+  test(
+    'one DHCPv6 row can link addresses but failed counters cannot follow',
+    () {
+      final rows = DeviceRecord.fromSnapshot(
+        RouterSnapshot(
+          fetchedAt: DateTime.now(),
+          trafficError: 'timeout',
+          dhcpDevices: DhcpDevice.parseAll({
+            'dhcp6_leases': [
+              {
+                'ip6addrs': [v6, 'fd00::1'],
+              },
+            ],
+          }),
+          hostHints: const [
+            HostHint(mac: mac, name: 'phone', addresses: [v6]),
+          ],
+          summary: TrafficSummary.fromJson({
+            'clients': [
+              {'ip': v6, 'bytes': 42},
+            ],
+          }),
+        ),
+      );
+      expect(rows.single.name, 'phone');
+      expect(rows.single.addresses, [v6, 'fd00::1']);
+      expect(rows.single.hasTraffic, isFalse);
+    },
+  );
 }

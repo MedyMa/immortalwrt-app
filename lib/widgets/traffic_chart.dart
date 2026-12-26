@@ -29,6 +29,17 @@ class _TrafficChartState extends State<_TrafficChart> {
         child: Center(child: Text('暂无趋势数据', style: _bodyStyle(context))),
       );
     }
+    return _HistoryChart(plot);
+  }
+}
+
+// Keep one grid, time axis and native drawing surface for all three charts.
+class _HistoryChart extends StatelessWidget {
+  const _HistoryChart(this.plot);
+  final TrafficPlot plot;
+
+  @override
+  Widget build(BuildContext context) {
     final style = TextStyle(
       fontSize: 10.5,
       height: 1.2,
@@ -75,7 +86,12 @@ class _TrafficChartState extends State<_TrafficChart> {
           height: bottom + line + 6,
           child: Stack(
             children: [
-              Positioned(left: 0, top: 0, height: line, child: label('Mbps')),
+              Positioned(
+                left: 0,
+                top: 0,
+                height: line,
+                child: label(plot.isQuality ? '%' : 'Mbps'),
+              ),
               for (var i = 0; i <= 4; i++)
                 Positioned(
                   left: 0,
@@ -220,7 +236,7 @@ class _TrafficLines extends CustomPainter {
     }
 
     draw(plot.download, _blue);
-    draw(plot.upload, _violet);
+    draw(plot.upload, plot.isQuality ? _amber : _violet);
     canvas.restore();
   }
 
@@ -239,13 +255,13 @@ class _IosTrafficLines extends StatefulWidget {
 class _IosTrafficLinesState extends State<_IosTrafficLines> {
   MethodChannel? _channel;
   bool _fallback = false;
-  late final TrafficPlot _initial = widget.plot;
+  TrafficPlot? _creating;
 
   Map<String, Object> _data(TrafficPlot plot) => {
     'down': plot.download,
     'up': plot.upload,
-    'blue': _blue.toARGB32(),
-    'violet': _violet.toARGB32(),
+    'firstColor': _blue.toARGB32(),
+    'secondColor': (plot.isQuality ? _amber : _violet).toARGB32(),
     'width': _trafficLineWidth,
   };
 
@@ -270,16 +286,18 @@ class _IosTrafficLinesState extends State<_IosTrafficLines> {
   @override
   Widget build(BuildContext context) {
     if (_fallback) return CustomPaint(painter: _TrafficLines(widget.plot));
+    if (_channel == null) _creating ??= widget.plot;
     return IgnorePointer(
       child: UiKitView(
         viewType: 'com.medyma.immortalwrt/traffic-lines',
         creationParamsCodec: const StandardMessageCodec(),
-        creationParams: _data(_initial),
+        creationParams: _data(_creating ?? widget.plot),
         onPlatformViewCreated: (id) {
           if (!mounted) return;
           _channel = MethodChannel('com.medyma.immortalwrt/traffic-lines/$id');
           // A refresh can finish while the native view is being created.
-          if (widget.plot != _initial) unawaited(_sync());
+          if (widget.plot != _creating) unawaited(_sync());
+          _creating = null;
         },
       ),
     );

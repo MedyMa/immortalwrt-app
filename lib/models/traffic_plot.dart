@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'router_models.dart';
 
+typedef _Sample = ({DateTime at, double? first, double? second});
+
 /// Shared, resolution-independent geometry for UIKit and Flutter. A segment
 /// starts with x/y followed by groups of two control points and an endpoint.
 class TrafficPlot {
@@ -13,30 +15,69 @@ class TrafficPlot {
     this.ticks,
     this.download,
     this.upload,
+    this.isQuality,
   );
 
   final DateTime start;
   final DateTime end;
   final Duration? offset;
   final List<String> ticks;
+  // The same two paths carry TX FAL and RX CRC on the quality chart.
+  final bool isQuality;
   final List<Float64List> download;
   final List<Float64List> upload;
 
   static TrafficPlot? fromSeries(TrafficSeries? series) {
     if (series == null || series.interval <= 0) return null;
-    final points = <TrafficPoint>[];
-    var peak = 0.0;
-    for (final p in series.points) {
+    return _build(
+      series.points.map(
+        (p) =>
+            (at: p.at, first: p.downBytesPerSecond, second: p.upBytesPerSecond),
+      ),
+      series.interval * 2.5,
+      series.routerUtcOffset,
+    );
+  }
+
+  static TrafficPlot? fromWifi(
+    WifiHistory history,
+    List<WifiPoint> points, {
+    required bool quality,
+  }) {
+    if (history.interval <= 0) return null;
+    return _build(
+      points.map(
+        (p) => (
+          at: p.at,
+          first: quality ? p.txFailurePercent : p.downBytesPerSecond,
+          second: quality ? p.rxCrcPercent : p.upBytesPerSecond,
+        ),
+      ),
+      history.interval * 1.5,
+      history.routerUtcOffset,
+      quality: quality,
+    );
+  }
+
+  static TrafficPlot? _build(
+    Iterable<_Sample> samples,
+    double maxGapSeconds,
+    Duration? offset, {
+    bool quality = false,
+  }) {
+    final points = <_Sample>[];
+    var peak = -1.0;
+    for (final p in samples) {
       if (points.isNotEmpty && !p.at.isAfter(points.last.at)) continue;
       points.add(p);
-      peak = math.max(peak, math.max(p.downBytesPerSecond, p.upBytesPerSecond));
+      peak = math.max(peak, math.max(p.first ?? -1.0, p.second ?? -1.0));
     }
-    if (points.isEmpty) return null;
+    if (peak < 0) return null;
 
-    // The lines are interval averages. Scaling by the independent instantaneous
-    // peak would flatten them. 1 Mbps is 1,000,000 bits per second.
-    const bytesPerMbps = 125000;
-    final target = peak / bytesPerMbps / 4;
+    // Rates are already bytes/s, including the wireless history buckets.
+    // The instantaneous Traffic peak is independent of these averages.
+    final divisor = quality ? 1.0 : 125000.0;
+    final target = (quality ? math.max(1.0, peak) : peak) / divisor / 4;
     final scale = target == 0
         ? 1.0
         : math.pow(10, (math.log(target) / math.ln10).floor()).toDouble();
@@ -56,40 +97,44 @@ class TrafficPlot {
     final start = points.first.at;
     final end = points.last.at;
     final span = end.difference(start).inMicroseconds;
-    final gapLimit = series.interval * 2.5 * Duration.microsecondsPerSecond;
-    final x = <double>[];
-    final down = <double>[];
-    final up = <double>[];
-    final downloads = <Float64List>[];
-    final uploads = <Float64List>[];
-
-    void flush() {
-      downloads.add(_curve(x, down));
-      uploads.add(_curve(x, up));
-      x.clear();
-      down.clear();
-      up.clear();
-    }
-
-    final maxBytes = step * 4 * bytesPerMbps;
-    for (var i = 0; i < points.length; i++) {
-      final p = points[i];
-      if (i > 0 &&
-          p.at.difference(points[i - 1].at).inMicroseconds > gapLimit) {
-        flush();
+    final gapLimit = maxGapSeconds * Duration.microsecondsPerSecond;
+    final ceiling = step * 4 * divisor;
+    // Missing TX/RX observations break only their own line. Both axes keep
+    // the band's full observed time span, including gaps and isolated dots.
+    List<Float64List> runs(double? Function(_Sample) read) {
+      final x = <double>[], y = <double>[];
+      final paths = <Float64List>[];
+      void flush() {
+        if (x.isEmpty) return;
+        paths.add(_curve(x, y));
+        x.clear();
+        y.clear();
       }
-      x.add(span > 0 ? p.at.difference(start).inMicroseconds / span : 0.5);
-      down.add(1 - p.downBytesPerSecond / maxBytes);
-      up.add(1 - p.upBytesPerSecond / maxBytes);
+
+      for (var i = 0; i < points.length; i++) {
+        final p = points[i];
+        final value = read(p);
+        if (value == null ||
+            (i > 0 &&
+                p.at.difference(points[i - 1].at).inMicroseconds > gapLimit)) {
+          flush();
+        }
+        if (value == null) continue;
+        x.add(span > 0 ? p.at.difference(start).inMicroseconds / span : 0.5);
+        y.add(1 - value / ceiling);
+      }
+      flush();
+      return paths;
     }
-    flush();
+
     return TrafficPlot._(
       start,
       end,
-      series.routerUtcOffset,
+      offset,
       ticks,
-      downloads,
-      uploads,
+      runs((p) => p.first),
+      runs((p) => p.second),
+      quality,
     );
   }
 
