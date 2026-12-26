@@ -77,10 +77,37 @@ DART_LOADER = """  Future<void>? _previewTask;
 
   Future<void> _loadPreview() async {
     const channel = MethodChannel('com.medyma.immortalwrt/preview');
-    final config = await channel.invokeMapMethod<String, dynamic>('configuration');
-    final tab = config!['tab'] as int;
+    final config = (await channel.invokeMapMethod<String, dynamic>('configuration'))!;
+    final tab = config['tab'] as int;
+    final appearance = config['appearance'] as String;
     if (tab < 0 || tab > 6) throw StateError('Invalid preview tab');
     if (!mounted) return;
+    final request = {'nonce': config['nonce'], 'tab': tab, 'appearance': appearance};
+    try {
+      await _paintPreview(tab, appearance);
+      if (!mounted) return;
+      if (Theme.of(context).brightness.name != appearance) {
+        throw StateError('Preview appearance changed while painting');
+      }
+    } catch (_) {
+      if (mounted) await channel.invokeMethod<void>('failed', request);
+      return;
+    }
+    await channel.invokeMethod<void>('ready', request);
+
+    // A new request replaces the whole app, including navigation and sheets.
+    while (mounted) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted) return;
+      final next = await channel.invokeMapMethod<String, dynamic>('configuration');
+      if (mounted && next?['nonce'] != config['nonce']) {
+        runApp(ImmortalWrtApp(key: UniqueKey()));
+        return;
+      }
+    }
+  }
+
+  Future<void> _paintPreview(int tab, String appearance) async {
     final snapshot = previewSnapshot();
     _liveSnapshot.value = snapshot;
     setState(() {
@@ -92,6 +119,16 @@ DART_LOADER = """  Future<void>? _previewTask;
     await Future<void>.delayed(const Duration(milliseconds: 500));
     WidgetsBinding.instance.scheduleFrame();
     await WidgetsBinding.instance.endOfFrame;
+    // The simulator's UI command can finish before Flutter receives its
+    // appearance change. Wait for the rendered theme before opening a sheet.
+    final wait = Stopwatch()..start();
+    while (mounted && Theme.of(context).brightness.name != appearance) {
+      if (wait.elapsed >= const Duration(seconds: 5)) {
+        throw StateError('Preview appearance did not settle');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await WidgetsBinding.instance.endOfFrame;
+    }
     if (!mounted) return;
     if (tab == 5) {
       ScrollableState? scroll;
@@ -120,25 +157,6 @@ DART_LOADER = """  Future<void>? _previewTask;
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await WidgetsBinding.instance.endOfFrame;
     }
-    if (!mounted) return;
-    await channel.invokeMethod<void>('ready', {
-      'nonce': config['nonce'],
-      'tab': tab,
-      'appearance': Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light',
-    });
-
-    // Keep this frame on screen until the host finishes capturing it.
-    // Replace the entire app (including Navigator, sheets, scroll and tab
-    // state) on a new request without killing the simulator process.
-    while (mounted) {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      if (!mounted) return;
-      final next = await channel.invokeMapMethod<String, dynamic>('configuration');
-      if (mounted && next?['nonce'] != config['nonce']) {
-        runApp(ImmortalWrtApp(key: UniqueKey()));
-        return;
-      }
-    }
   }
 """
 
@@ -159,9 +177,9 @@ SWIFT_CHANNEL = """    previewChannel = FlutterMethodChannel(name: "com.medyma.i
       }
       switch call.method {
       case "configuration":
-        result(["tab": tab, "nonce": nonce])
-      case "ready":
-        guard let payload = call.arguments as? [String: Any],
+        result(["tab": tab, "nonce": nonce, "appearance": appearance])
+      case "ready", "failed":
+        guard var payload = call.arguments as? [String: Any],
               payload["nonce"] as? String == nonce,
               payload["tab"] as? Int == tab,
               payload["appearance"] as? String == appearance else {
@@ -169,6 +187,7 @@ SWIFT_CHANNEL = """    previewChannel = FlutterMethodChannel(name: "com.medyma.i
           return
         }
         do {
+          if call.method == "failed" { payload["failed"] = true }
           let data = try JSONSerialization.data(withJSONObject: payload)
           try data.write(to: directory.appendingPathComponent("ios-preview-ready.json"), options: .atomic)
           result(nil)

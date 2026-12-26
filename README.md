@@ -97,7 +97,7 @@ CI 使用 Flutter 3.47.5、Android 17 SDK（API 37）以及 Xcode 27 / iOS 27 SD
 
 真实 iPhone / TestFlight 需要有效的 Apple Developer Program、签名证书、描述文件和 App Store Connect 记录，详见 [TestFlight 发布说明](#testflight-发布详情)。
 
-原生页面截图由 **Render native iOS pages** 单独构建，覆盖浅色、深色各四页。每页必须通过渲染就绪确认和图片有效性检查才发布截图；应用代码、iOS 工程、资源和依赖变化均会触发预览。
+原生页面截图由 **Render native iOS pages** 单独构建，覆盖浅色、深色各 7 个页面和弹窗。安装准备、浅色和深色渲染分别计时。每页必须通过渲染就绪确认和图片有效性检查才发布截图。应用代码、iOS 工程、资源和依赖变化均会触发预览。
 
 ```sh
 flutter pub get

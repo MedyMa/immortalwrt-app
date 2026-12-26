@@ -11,6 +11,8 @@ import uuid
 import zlib
 
 BUNDLE = "com.medyma.immortalwrtApp"
+SETUP_SECONDS = 540
+# Seven pages share one bounded window per appearance.
 RENDER_SECONDS = 540
 READY_SECONDS = 120
 CAPTURE_SECONDS = 120
@@ -23,16 +25,29 @@ def run(args, timeout=60, deadline=None, **kwargs):
         timeout = min(timeout, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("iOS preview render deadline exceeded")
-    print("Running:", " ".join(map(str, args)), flush=True)
-    return subprocess.run(args, check=True, timeout=timeout, **kwargs)
+    print(f"Running (limit {timeout:.1f}s):", " ".join(map(str, args)), flush=True)
+    started = time.monotonic()
+    try:
+        return subprocess.run(args, check=True, timeout=timeout, **kwargs)
+    finally:
+        print(f"Command elapsed: {time.monotonic() - started:.1f}s", flush=True)
+
+
+class PreviewFrameError(RuntimeError):
+    """The active preview could not paint the requested page and theme."""
 
 
 def wait_ready(marker, expected, deadline):
     while time.monotonic() < deadline:
         try:
             value = json.loads(marker.read_text(encoding="utf-8"))
-            if value == expected:
-                return
+            # JSON true and 1 compare equal in Python. Only accept a numeric
+            # tab and a matching request, including on the failure path.
+            if isinstance(value, dict) and type(value.get("tab")) is int:
+                if value == expected:
+                    return
+                if value.get("failed") is True and value == dict(expected, failed=True):
+                    raise PreviewFrameError(f"Preview could not paint the requested frame: {expected}")
         except (FileNotFoundError, json.JSONDecodeError):
             pass
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
@@ -330,9 +345,10 @@ def capture_page(device, marker, gallery, tab, appearance, out, page_deadline, c
 
 
 def render(out=Path("ios-native-pages")):
-    deadline = time.monotonic() + RENDER_SECONDS
+    deadline = time.monotonic() + SETUP_SECONDS
     session = out.parent / SESSION_NAME
     device = None
+    phase = "simulator setup"
     out.mkdir(exist_ok=True)
     # Prevent artifacts from previous invocations being presented as fresh pages.
     for path in out.glob("ios-*.png"):
@@ -341,6 +357,7 @@ def render(out=Path("ios-native-pages")):
         device, identity, created = acquire_device(session, deadline)
         if created:
             boot_device(device, deadline)
+        phase = "install and locate preview"
         install_preview(device, deadline)
         container = run(["xcrun", "simctl", "get_app_container", device, BUNDLE, "data"],
                         timeout=120, capture_output=True, deadline=deadline).stdout.decode().strip()
@@ -348,6 +365,10 @@ def render(out=Path("ios-native-pages")):
         run(["xcrun", "simctl", "status_bar", device, "override", "--time", "9:41",
              "--batteryState", "charged", "--batteryLevel", "100"], deadline=deadline)
         for appearance in ("light", "dark"):
+            # Installation and a slow light gallery must not starve later
+            # captures. Never extend this deadline during retries.
+            deadline = time.monotonic() + RENDER_SECONDS
+            phase = f"{appearance} appearance"
             if appearance == "dark":
                 # The light gallery ends with a native/modal sheet. Do not
                 # deliver a native appearance change into the old hierarchy.
@@ -356,34 +377,41 @@ def render(out=Path("ios-native-pages")):
                     timeout=30, deadline=deadline)
             run(["xcrun", "simctl", "ui", device, "appearance", appearance], deadline=deadline)
             for tab in range(7):
+                phase = f"{appearance} page {tab} readiness"
                 cold_start = tab == 0
                 # A slow frame acknowledgement must not consume the screenshot
-                # budget. The overall render deadline still caps both phases.
+                # budget. The appearance deadline still caps both phases.
                 ready_started = time.monotonic()
                 ready_deadline = min(deadline, ready_started + READY_SECONDS)
-                if cold_start:
-                    gallery = launch_preview(device, marker, tab, appearance, ready_deadline)
-                else:
-                    expected = request_page(marker, gallery, tab, appearance)
-                    try:
+                try:
+                    if cold_start:
+                        gallery = launch_preview(device, marker, tab, appearance, ready_deadline)
+                    else:
+                        expected = request_page(marker, gallery, tab, appearance)
                         wait_ready(marker, expected, ready_deadline)
-                    except TimeoutError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        # One bounded process recovery for this page. A fresh
-                        # nonce/session is required; never capture the last UI.
-                        print(f"Readiness timed out for {appearance} page {tab}; "
-                              "relaunching gallery once", flush=True)
-                        recovery_deadline = min(deadline, time.monotonic() + RECOVERY_SECONDS)
-                        gallery = launch_preview(device, marker, tab, appearance, recovery_deadline)
-                        cold_start = True
+                except (TimeoutError, PreviewFrameError) as error:
+                    if time.monotonic() >= deadline:
+                        raise
+                    # A successful launch does not guarantee a first frame.
+                    # A fresh session and nonce also isolate a late first ack.
+                    print(f"Readiness failed for {appearance} page {tab} ({error}); "
+                          "relaunching gallery once", flush=True)
+                    recovery_deadline = min(deadline, time.monotonic() + RECOVERY_SECONDS)
+                    gallery = launch_preview(device, marker, tab, appearance, recovery_deadline)
+                    cold_start = True
                 ready_elapsed = time.monotonic() - ready_started
+                phase = f"{appearance} page {tab} capture and validation"
                 capture_deadline = min(deadline, time.monotonic() + CAPTURE_SECONDS)
                 remaining = capture_deadline - time.monotonic()
                 print(f"Ready {appearance} page {tab} after {ready_elapsed:.1f}s; "
                       f"capture budget {remaining:.1f}s", flush=True)
                 capture_page(device, marker, gallery, tab, appearance, out,
                              capture_deadline, cold_start)
+    except Exception as error:
+        if __name__ == "__main__":
+            print(f"::error::iOS preview failed during {phase} ({type(error).__name__}), "
+                  f"{max(0, deadline - time.monotonic()):.1f}s remaining in phase budget", flush=True)
+        raise
     finally:
         if device:
             cleanup_device(device)

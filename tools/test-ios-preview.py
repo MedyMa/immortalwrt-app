@@ -151,6 +151,8 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(dart.count("_restoreSavedSession"), 1)
             self.assertIn("await WidgetsBinding.instance.endOfFrame", dart)
             self.assertIn("'nonce': config['nonce']", dart)
+            self.assertIn("Theme.of(context).brightness.name != appearance", dart)
+            self.assertIn("invokeMethod<void>('failed'", dart)
             self.assertIn("if (tab == 4)", dart)
             self.assertIn("_liveSnapshot.value = snapshot;", dart)
             # Compare the injected call with the current tile's actual tap handler.
@@ -167,6 +169,8 @@ class PreparationTests(unittest.TestCase):
             swift = (root / "ios/Runner/AppDelegate.swift").read_text()
             self.assertIn('config["session"] as? String == session', swift)
             self.assertIn('payload["nonce"] as? String == nonce', swift)
+            self.assertIn('result(["tab": tab, "nonce": nonce, "appearance": appearance])', swift)
+            self.assertIn('case "ready", "failed":', swift)
 
     def test_ambiguous_restore_or_partial_rename_rejected_before_writes(self):
         for extra in ("", "SavedSession"):
@@ -218,6 +222,20 @@ class ReadinessTests(unittest.TestCase):
         with patch.object(render.time, "monotonic", return_value=0), patch.object(render.time, "sleep"):
             render.wait_ready(marker, expected, 1)
         self.assertEqual(marker.read_text.call_count, 6)
+
+    def test_only_current_render_failure_interrupts_wait(self):
+        expected = dict(nonce="fresh", tab=1, appearance="dark")
+        marker = unittest.mock.Mock()
+        marker.read_text.side_effect = [
+            json.dumps(dict(expected, failed=True, nonce="old")),
+            json.dumps(dict(expected, failed=True, appearance="light")),
+            json.dumps(dict(expected, tab=True)),
+            json.dumps(dict(expected, failed=True)),
+        ]
+        with patch.object(render.time, "monotonic", return_value=0), patch.object(render.time, "sleep"):
+            with self.assertRaises(render.PreviewFrameError):
+                render.wait_ready(marker, expected, 1)
+        self.assertEqual(marker.read_text.call_count, 4)
 
     def test_missing_readiness_times_out(self):
         marker = unittest.mock.Mock()
@@ -566,7 +584,33 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(effective_timeouts, [45])
             self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
 
-    def test_global_deadline_still_caps_capture_after_slow_readiness(self):
+    def test_install_and_each_appearance_have_independent_bounded_budgets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            now = [1000.0]
+            budgets = []
+
+            def slow_host(args, **kwargs):
+                action = simctl_action(args)
+                if action == "install":
+                    now[0] += 110
+                if action == "ui":
+                    budgets.append(kwargs["deadline"] - now[0])
+                if action == "io":
+                    # Each capture succeeds within the individual timeout,
+                    # but both galleries plus installation take over 540s.
+                    now[0] += 35
+                return fake(args, **kwargs)
+
+            with patch.object(render.time, "monotonic", side_effect=lambda: now[0]), patch.object(
+                    render, "run", side_effect=slow_host):
+                out = Path(directory) / "out"
+                render.render(out)
+            self.assertEqual(budgets, [render.RENDER_SECONDS] * 2)
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+            self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_appearance_deadline_still_caps_capture_after_slow_readiness(self):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
             now = [1000.0]
@@ -743,6 +787,18 @@ class RenderTests(unittest.TestCase):
             for key in ("tab", "appearance"):
                 self.assertEqual(first[key], retry[key])
 
+    def test_repeated_frame_error_never_publishes_a_wrong_appearance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "wait_ready", side_effect=render.PreviewFrameError("theme")):
+                with self.assertRaises(render.PreviewFrameError):
+                    render.render(out)
+            self.assertEqual(sum(simctl_action(c) == "launch" for c in calls), 2)
+            self.assertNotEqual(self.requests[0]["nonce"], self.requests[1]["nonce"])
+            self.assertEqual(list(out.glob("*.png")), [])
+
     def test_unacknowledged_next_page_does_not_repeat_last_screenshot(self):
         with tempfile.TemporaryDirectory() as directory:
             fake, calls = self.simulated(directory)
@@ -857,6 +913,26 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(len(list(out.glob("ios-light-*.png"))), 7)
             self.assertEqual(list(out.glob("ios-dark-*.png")), [])
             self.assertEqual([c[2] for c in calls[-2:]], ["shutdown", "delete"])
+
+    def test_cold_gallery_ack_timeout_relaunches_once_before_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            original = render.wait_ready
+
+            def stall_first(marker, expected, deadline):
+                if len(self.requests) == 1:
+                    raise TimeoutError("cold launch did not paint")
+                return original(marker, expected, deadline)
+
+            with patch.object(render, "run", side_effect=fake), patch.object(
+                    render, "wait_ready", side_effect=stall_first):
+                render.render(out)
+            first, retry = self.requests[:2]
+            self.assertEqual([first["tab"], retry["tab"]], [0, 0])
+            self.assertNotEqual(first["nonce"], retry["nonce"])
+            self.assertNotEqual(first["session"], retry["session"])
+            self.assertEqual(len([c for c in calls if simctl_action(c) == "io"]), 14)
 
     def test_failed_dark_launch_does_not_publish_light_as_dark(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -17,7 +17,7 @@ permissions:
 jobs:
   render:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 68
     steps:
       - uses: actions/checkout@v7
       - name: Test preview tooling
@@ -48,8 +48,8 @@ jobs:
         timeout-minutes: 11
         run: python3 tools/render-ios-preview.py --prepare-device
       - name: Render all pages in iOS 27
-        # Script has a 540 second render deadline + at most 40 seconds cleanup.
-        timeout-minutes: 12
+        # Setup + two galleries at 9 minutes each, then bounded cleanup.
+        timeout-minutes: 30
         run: python3 tools/render-ios-preview.py
       - uses: actions/upload-artifact@v7
         with:
