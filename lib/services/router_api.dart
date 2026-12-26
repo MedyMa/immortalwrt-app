@@ -151,7 +151,9 @@ class RouterApi {
           .then<Object?>((response) async {
             final status = response.statusCode;
             if (status != 200) {
-              await response.stream.listen(null).cancel();
+              // The status already determines the error. Slow or failed body
+              // cleanup must not delay retries or mask authentication errors.
+              response.stream.listen(null).cancel().ignore();
               if (status == 401 || status == 403) {
                 throw login
                     ? RouterLoginException.http(status)

@@ -11,6 +11,26 @@ import 'package:immortalwrt_app/services/router_background.dart';
 import 'package:immortalwrt_app/services/router_session.dart';
 
 void main() {
+  test('slow response cleanup does not mask an HTTP login failure', () async {
+    final cleanup = Completer<void>();
+    final body = StreamController<List<int>>(onCancel: () => cleanup.future);
+    final api = RouterApi(
+      Uri.parse('https://router.example.com'),
+      client: MockClient.streaming((request, stream) async {
+        await stream.drain<void>();
+        return http.StreamedResponse(body.stream, 401);
+      }),
+    );
+    addTearDown(api.close);
+    await expectLater(
+      api.login('u', 'p'),
+      throwsA(isA<RouterLoginException>()),
+    );
+    expect(body.hasListener, isFalse);
+    cleanup.completeError(StateError('late cleanup failure'));
+    await body.close();
+  });
+
   test(
     'scheduled reads omit detail, keep only a scoped recent brief',
     () async {
