@@ -22,6 +22,7 @@ import UIKit
     registrar.register(SystemActionFactory(messenger: registrar.messenger()),
                        withId: "com.medyma.immortalwrt/action-button")
     registrar.register(SystemSymbolFactory(), withId: "com.medyma.immortalwrt/symbol")
+    registrar.register(SystemActivityFactory(), withId: "com.medyma.immortalwrt/activity-indicator")
     registrar.register(SystemTabBarFactory(messenger: registrar.messenger()),
                        withId: "com.medyma.immortalwrt/system-tab-bar")
     registrar.register(SystemSettingsFactory(messenger: registrar.messenger()),
@@ -288,6 +289,44 @@ private final class TrafficCanvas: UIView {
       path.stroke()
     }
   }
+}
+
+private final class SystemActivityFactory: NSObject, FlutterPlatformViewFactory {
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier viewId: Int64,
+              arguments args: Any?) -> FlutterPlatformView {
+    let params = args as? [String: Any]
+    let diameter = (params?["diameter"] as? NSNumber)?.doubleValue ?? 20
+    return SystemActivityView(frame: frame, diameter: CGFloat(diameter))
+  }
+}
+
+private final class SystemActivityView: NSObject, FlutterPlatformView {
+  private let host: UIView
+
+  init(frame: CGRect, diameter: CGFloat) {
+    host = UIView(frame: frame)
+    super.init()
+    host.isUserInteractionEnabled = false
+    let indicator = UIActivityIndicatorView(style: diameter > 20 ? .large : .medium)
+    indicator.translatesAutoresizingMaskIntoConstraints = false
+    host.addSubview(indicator)
+    NSLayoutConstraint.activate([
+      indicator.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+      indicator.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+    ])
+    let width = indicator.intrinsicContentSize.width
+    if width > 0 {
+      let scale = diameter / width
+      indicator.transform = CGAffineTransform(scaleX: scale, y: scale)
+    }
+    indicator.startAnimating()
+  }
+
+  func view() -> UIView { host }
 }
 
 private class SystemSettingsFactory: NSObject, FlutterPlatformViewFactory {

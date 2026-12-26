@@ -571,8 +571,8 @@ class RouterApi {
     final serverEpoch = int.tryParse('${metricsData?['sampled_at']}');
     _updateRouterOffset(systemData?['localtime'], serverEpoch);
     final historyTime = _clock();
-    // A new traffic visit always reads a fresh window. Release the bulky app
-    // list and curves once the next non-traffic page has actually loaded.
+    // Keep large traffic records out of unrelated page snapshots. A short
+    // Android tab revisit can reuse a bounded window in the view layer.
     final keepTraffic =
         section == RouterSection.traffic || section == RouterSection.live;
     final history = windowData == null

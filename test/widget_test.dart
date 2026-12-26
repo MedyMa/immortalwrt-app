@@ -366,7 +366,12 @@ class _WifiApi extends _FakeRouterApi {
 }
 
 class _TrafficV2Api extends _FakeRouterApi {
+  _TrafficV2Api({this.releaseWindow = false});
+  final bool releaseWindow;
   final pending = Completer<RouterSnapshot>();
+  bool failTraffic = false;
+  bool emptyTraffic = false;
+  bool previousHadWindow = false;
 
   @override
   Future<RouterSnapshot> fetch({
@@ -374,8 +379,16 @@ class _TrafficV2Api extends _FakeRouterApi {
     RouterSnapshot? previous,
   }) async {
     sections.add(section);
+    previousHadWindow = previous?.trafficWindow != null;
     if (section == RouterSection.live) return pending.future;
     final now = DateTime.now();
+    if (section == RouterSection.traffic) {
+      if (failTraffic) throw const RouterApiException('流量读取超时');
+      if (emptyTraffic) return RouterSnapshot(fetchedAt: now);
+    }
+    if (releaseWindow && section != RouterSection.traffic) {
+      return RouterSnapshot(fetchedAt: now);
+    }
     final end = now.millisecondsSinceEpoch ~/ 1000;
     return RouterSnapshot(
       fetchedAt: now,
@@ -534,8 +547,144 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
   });
-  for (final page in ['设备', 'Wi-Fi', '流量']) {
-    testWidgets('iOS $page data recheck uses Apple indicator', (tester) async {
+  testWidgets('Android tab changes are silent even while a read is pending', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = _PullRefreshApi();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final page in ['设备', 'Wi-Fi', '流量', '总览']) {
+      api.gate = Completer<RouterSnapshot>();
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('compact-navigation')),
+          matching: find.text(page),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('正在核对数据'), findsNothing);
+      expect(find.text('未获取到 Traffic App 采集数据'), findsNothing);
+      expect(find.byIcon(Icons.sync_rounded), findsNothing);
+      expect(find.byType(RefreshProgressIndicator), findsNothing);
+      expect(find.byType(RefreshIndicator), findsOneWidget);
+      await api.release();
+      await tester.pump();
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Android ignores a late error after switching during a pull', (
+    tester,
+  ) async {
+    final api = _PullRefreshApi();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final previous = Completer<RouterSnapshot>();
+    api.gate = previous;
+    final before = api.sections.length;
+    final indicator = tester.state<RefreshIndicatorState>(
+      find.byType(RefreshIndicator),
+    );
+    unawaited(indicator.show());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(api.sections.last, RouterSection.overview);
+    expect(api.sections, hasLength(before + 1));
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+    api.gate = null;
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Wi-Fi'),
+      ),
+    );
+    await tester.pump();
+    expect(api.sections.last, RouterSection.wifi);
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
+    previous.completeError(const RouterApiException('旧页面超时'));
+    await tester.pump();
+    expect(find.textContaining('旧页面超时'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Android revisits reuse recent data but a pull forces a read', (
+    tester,
+  ) async {
+    final api = _TrafficV2Api(releaseWindow: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pump();
+    Future<void> visit(String page) async {
+      await tester.tap(
+        find.descendant(
+          of: find.byType(NavigationRail),
+          matching: find.text(page),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await visit('流量');
+    await visit('设备');
+    expect(api.previousHadWindow, isFalse);
+    await visit('流量');
+    expect(api.sections.where((s) => s == RouterSection.traffic), hasLength(1));
+    expect(find.text('流量波形'), findsOneWidget);
+    expect(find.text('WAN 总流量'), findsOneWidget);
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh();
+    await tester.pump();
+    expect(api.sections.where((s) => s == RouterSection.traffic), hasLength(2));
+    expect(api.previousHadWindow, isTrue);
+    await visit('设备');
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      SystemChannels.system.name,
+      const JSONMessageCodec().encodeMessage({'type': 'memoryPressure'}),
+      (_) {},
+    );
+    await visit('流量');
+    expect(api.sections.where((s) => s == RouterSection.traffic), hasLength(3));
+    expect(api.previousHadWindow, isFalse);
+    api.failTraffic = true;
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh();
+    await tester.pump();
+    expect(find.textContaining('流量读取超时'), findsOneWidget);
+    expect(find.text('WAN 总流量'), findsOneWidget);
+    api.failTraffic = false;
+    api.emptyTraffic = true;
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh();
+    await tester.pump();
+    expect(find.textContaining('流量读取超时'), findsNothing);
+    expect(find.text('WAN 总流量'), findsNothing);
+    expect(find.text('未获取到 Traffic App 采集数据'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final page in ['设备', 'Wi-Fi', '流量', '总览']) {
+    testWidgets('iOS $page tab switches read silently', (tester) async {
       final api = _PullRefreshApi();
       await tester.pumpWidget(
         MaterialApp(
@@ -544,11 +693,21 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      if (page == '总览') {
+        await tester.tap(find.text('Wi-Fi').last);
+        await tester.pumpAndSettle();
+      }
+      final before = api.sections.length;
       api.gate = Completer<RouterSnapshot>();
       await tester.tap(find.text(page).last);
       await tester.pump();
-      expect(find.text('正在核对数据 · 下方是上次成功读取的状态'), findsOneWidget);
-      expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+      expect(api.sections.length, before + 1);
+      expect(find.textContaining('正在核对数据'), findsNothing);
+      expect(find.byType(CupertinoActivityIndicator), findsNothing);
+      expect(
+        find.byType(CupertinoSliverRefreshControl, skipOffstage: false),
+        findsOneWidget,
+      );
       expect(find.byIcon(Icons.sync_rounded), findsNothing);
       expect(find.byType(CircularProgressIndicator), findsNothing);
       await api.release();
@@ -557,6 +716,106 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    void expectSilentResume() {
+      expect(find.textContaining('正在核对数据'), findsNothing);
+      expect(find.text('核对中'), findsNothing);
+      expect(find.text('后台摘要'), findsNothing);
+      expect(find.byIcon(Icons.sync_rounded), findsNothing);
+      expect(find.byType(CupertinoActivityIndicator), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(RefreshProgressIndicator), findsNothing);
+    }
+
+    testWidgets('$platform resumes silently without replacing the page', (
+      tester,
+    ) async {
+      final api = _PullRefreshApi();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: platform),
+          home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final scroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('router-page-scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final position = tester.state<ScrollableState>(scroll).position;
+      position.jumpTo(48);
+      await tester.pumpAndSettle();
+      final before = api.sections.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      api.gate = Completer<RouterSnapshot>();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(api.sections, hasLength(before + 1));
+      expect(api.sections.last, RouterSection.overview);
+      expect(tester.state<ScrollableState>(scroll).position, same(position));
+      expect(position.pixels, closeTo(48, 0.1));
+      expect(find.text('互联网'), findsOneWidget);
+      expectSilentResume();
+      await api.release();
+      await tester.pumpAndSettle();
+      expectSilentResume();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('$platform discards an interrupted pull on resume', (
+      tester,
+    ) async {
+      final api = _PullRefreshApi();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: platform),
+          home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final previous = Completer<RouterSnapshot>();
+      api.gate = previous;
+      final before = api.sections.length;
+      if (platform == TargetPlatform.android) {
+        final indicator = tester.state<RefreshIndicatorState>(
+          find.byType(RefreshIndicator),
+        );
+        unawaited(indicator.show());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+        expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+      } else {
+        await tester.timedDrag(
+          find.byKey(const ValueKey('router-page-scroll')),
+          const Offset(0, 400),
+          const Duration(milliseconds: 500),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+      }
+      expect(api.sections, hasLength(before + 1));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      api.gate = Completer<RouterSnapshot>();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(api.sections, hasLength(before + 2));
+      expectSilentResume();
+      previous.completeError(const RouterApiException('过期的刷新'));
+      await tester.pump();
+      expect(find.textContaining('过期的刷新'), findsNothing);
+      expectSilentResume();
+      await api.release();
+      await tester.pumpAndSettle();
+      expectSilentResume();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   for (final page in ['总览', '设备', 'Wi-Fi', '流量']) {
     testWidgets(
       'iOS $page uses native pull refresh and completes the gesture',

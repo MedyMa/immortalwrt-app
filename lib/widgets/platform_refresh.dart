@@ -1,8 +1,72 @@
 part of '../main.dart';
 
+/// UIKit owns the animation on iPhone. Non-iOS widget hosts have no UIKit
+/// platform views, so they render the equivalent Cupertino indicator.
+class _IosActivityIndicator extends StatelessWidget {
+  const _IosActivityIndicator({this.diameter = 20});
+
+  final double diameter;
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb || !Platform.isIOS) {
+      return CupertinoActivityIndicator(radius: diameter / 2);
+    }
+    return IgnorePointer(
+      child: SizedBox.square(
+        dimension: diameter,
+        child: UiKitView(
+          viewType: 'com.medyma.immortalwrt/activity-indicator',
+          creationParams: {'diameter': diameter},
+          creationParamsCodec: const StandardMessageCodec(),
+        ),
+      ),
+    );
+  }
+}
+
+Widget _iosPullIndicator(
+  BuildContext context,
+  RefreshIndicatorMode state,
+  double pulledExtent,
+  double triggerDistance,
+  double indicatorExtent,
+) {
+  if (state == RefreshIndicatorMode.inactive ||
+      (state == RefreshIndicatorMode.drag && pulledExtent <= 16)) {
+    return const SizedBox.shrink();
+  }
+  final progress = switch (state) {
+    RefreshIndicatorMode.drag =>
+      (pulledExtent / triggerDistance).clamp(0.0, 1.0).toDouble(),
+    RefreshIndicatorMode.done =>
+      (pulledExtent / indicatorExtent).clamp(0.0, 1.0).toDouble(),
+    _ => 1.0,
+  };
+  // The pull sliver changes height on each drag event. Keep the native
+  // view at a fixed size and move it below the status bar.
+  return Stack(
+    clipBehavior: Clip.none,
+    children: [
+      Positioned(
+        top: MediaQuery.viewPaddingOf(context).top + 16,
+        left: 0,
+        right: 0,
+        child: Center(
+          child: Opacity(
+            opacity: Curves.easeOut.transform(progress),
+            child: const _IosActivityIndicator(),
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
 /// Refresh follows each platform's scroll interaction and indicator style.
 class _PlatformRefreshable extends StatelessWidget {
   const _PlatformRefreshable({
+    super.key,
     required this.onRefresh,
     required this.padding,
     required this.children,
@@ -36,23 +100,7 @@ class _PlatformRefreshable extends StatelessWidget {
         slivers: [
           CupertinoSliverRefreshControl(
             onRefresh: onRefresh,
-            builder:
-                (
-                  context,
-                  state,
-                  pulledExtent,
-                  triggerDistance,
-                  indicatorExtent,
-                ) => Transform.translate(
-                  offset: Offset(0, MediaQuery.viewPaddingOf(context).top),
-                  child: CupertinoSliverRefreshControl.buildRefreshIndicator(
-                    context,
-                    state,
-                    pulledExtent,
-                    triggerDistance,
-                    indicatorExtent,
-                  ),
-                ),
+            builder: _iosPullIndicator,
           ),
           ...content,
         ],

@@ -4,9 +4,11 @@ class _Wifi extends StatefulWidget {
   const _Wifi({
     required super.key,
     required this.snapshot,
+    required this.awaitingHistory,
     required this.current,
   });
   final RouterSnapshot snapshot;
+  final bool awaitingHistory;
   final bool current;
   @override
   State<_Wifi> createState() => _WifiState();
@@ -193,7 +195,7 @@ class _WifiState extends State<_Wifi> {
                 if (_quality != null)
                   _HistoryChart(_quality!)
                 else
-                  _ChartEmpty('暂无质量历史'),
+                  _ChartEmpty(widget.awaitingHistory ? '—' : '暂无质量历史'),
                 const SizedBox(height: 9),
                 const _WifiLegend('TX FAL', 'RX CRC', _blue, _amber),
               ],
@@ -212,7 +214,7 @@ class _WifiState extends State<_Wifi> {
                 if (_activity != null)
                   _HistoryChart(_activity!)
                 else
-                  _ChartEmpty('暂无活动历史'),
+                  _ChartEmpty(widget.awaitingHistory ? '—' : '暂无活动历史'),
                 const SizedBox(height: 9),
                 const _WifiLegend('下载', '上传', _blue, _violet),
               ],

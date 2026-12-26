@@ -3,6 +3,7 @@ package com.medyma.immortalwrt_app
 import android.os.Build
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.content.res.Configuration
 import android.view.accessibility.AccessibilityManager
 import io.flutter.embedding.android.FlutterActivity
@@ -15,35 +16,63 @@ class MainActivity : FlutterActivity() {
 
     override fun onStart() {
         super.onStart()
-        RouterRefreshService.foreground()
+        refreshChannel?.let { RouterRefreshService.foreground(it) }
+        if (networkCallback != null) return
         val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            private var first = manager.activeNetwork != null
-            override fun onAvailable(network: Network) {
-                if (!first) runOnUiThread {
-                    if (networkCallback === this) refreshChannel?.invokeMethod("network", null)
-                }
-                first = false
-            }
-            override fun onLost(network: Network) {
-                first = false
-            }
-        }
         try {
-            manager.registerDefaultNetworkCallback(callback)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                // Snapshot the initial network before registering. A handover
+                // during registration must not be mistaken for the first echo.
+                private var current: Network? = manager.activeNetwork
+                private var validated: Boolean? = null
+
+                private fun signal(method: String) {
+                    runOnUiThread {
+                        if (networkCallback === this) refreshChannel?.invokeMethod(method, null)
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    if (network == current) return
+                    current = network
+                    validated = null
+                    signal("network")
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    if (network != current) return
+                    val ready = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    if (ready && validated == false) signal("networkReady")
+                    validated = ready
+                }
+
+                override fun onLost(network: Network) {
+                    if (network == current) {
+                        current = null
+                        validated = null
+                    }
+                }
+            }
             networkCallback = callback
+            manager.registerDefaultNetworkCallback(callback)
         } catch (_: RuntimeException) {
+            networkCallback = null
             // Foreground polling can recover even if monitoring is unavailable.
         }
     }
 
     override fun onStop() {
-        RouterRefreshService.visible = false
-        networkCallback?.let {
-            val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-            manager.unregisterNetworkCallback(it)
-        }
+        refreshChannel?.let { RouterRefreshService.background(it) }
+        val callback = networkCallback
         networkCallback = null
+        if (callback != null) {
+            try {
+                val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+                manager.unregisterNetworkCallback(callback)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered by the system.
+            }
+        }
         super.onStop()
     }
     private var appearanceChannel: MethodChannel? = null
@@ -74,7 +103,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         refreshChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             RouterRefreshService.CHANNEL)
-        RouterRefreshService.interactive = refreshChannel
+        refreshChannel?.let { RouterRefreshService.attach(it) }
         refreshChannel?.setMethodCallHandler { call, result ->
             if (call.method == "schedule" || call.method == "cancel") {
                 try {
@@ -108,9 +137,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        if (RouterRefreshService.interactive === refreshChannel) {
-            RouterRefreshService.interactive = null
-        }
+        refreshChannel?.let { RouterRefreshService.detach(it) }
         refreshChannel?.setMethodCallHandler(null)
         refreshChannel = null
         accessibilityManager?.removeTouchExplorationStateChangeListener(touchExplorationListener)

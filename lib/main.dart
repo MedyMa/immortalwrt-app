@@ -303,10 +303,25 @@ class RouterHome extends StatefulWidget {
 class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   final _navigationVisible = ValueNotifier(true);
   double _scrollGesture = 0;
+  Key _refreshKey = UniqueKey();
+  bool _pullInProgress = false;
+  bool _pulledAtTop = false;
+  final _wifiPageKey = GlobalKey();
+
+  void _resetPull() {
+    _refreshKey = UniqueKey();
+    _pulledAtTop = false;
+    _pullInProgress = false;
+  }
 
   bool _onScroll(ScrollNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
       return false;
+    }
+    // ScrollEnd can precede Android's onRefresh while the indicator snaps
+    // into place. Keep the pull marked until we move away from the top.
+    if (notification.metrics.pixels > notification.metrics.minScrollExtent) {
+      _pulledAtTop = false;
     }
     if (notification is ScrollStartNotification) {
       _scrollGesture = 0;
@@ -323,6 +338,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         return false;
       }
       if (userDrag && delta != 0) {
+        if (delta < 0 &&
+            (notification is OverscrollNotification ||
+                notification.metrics.pixels <
+                    notification.metrics.minScrollExtent)) {
+          _pulledAtTop = true;
+        }
         if (delta.sign != _scrollGesture.sign) _scrollGesture = 0;
         _scrollGesture += delta;
         if (_scrollGesture > _NavigationGeometry.dragThreshold) {
@@ -344,7 +365,6 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   String? _error;
   bool _loading = false;
   bool _foreground = true;
-  bool _checking = false;
   bool _requiresLogin = false;
   int? _activeRefresh;
   int _failures = 0;
@@ -354,10 +374,117 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   Future<void> _storageChanges = Future.value();
   bool _disconnecting = false;
   DateTime? _lastFullRefresh;
+  // Android can revisit a page during its normal polling interval. Track
+  // freshness without keeping offscreen widget trees alive.
+  final _pollClock = Stopwatch()..start();
+  final _nextRead = <RouterSection, Duration>{};
+  final _tabIcons = TrafficCatalogCache();
+  // Android traffic reads have their own previous result. The overview's
+  // live notifier must never keep an offscreen 24-hour archive alive.
+  RouterSnapshot? _trafficPage;
+  bool _androidTabs = false;
   int _requestVersion = 0;
   int _tab = 0;
   String _url = 'https://bananapi.x.ddnsto.com';
   String _username = '';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _androidTabs = Theme.of(context).platform == TargetPlatform.android;
+    if (!_androidTabs) _clearRecentReads();
+  }
+
+  void _clearRecentReads({bool keepVisible = false}) {
+    _nextRead.clear();
+    if (!keepVisible || _tab != 3) _trafficPage = null;
+    _tabIcons.clear();
+  }
+
+  void _releaseInactiveTraffic({bool switching = false}) {
+    if (_trafficPage == null || (!switching && _tab == 3)) return;
+    final due = _nextRead[RouterSection.traffic];
+    if (due == null || due <= _pollClock.elapsed) {
+      _nextRead.remove(RouterSection.traffic);
+      _trafficPage = null;
+    }
+  }
+
+  void _rememberRead(
+    RouterSection read,
+    RouterSnapshot data, {
+    Duration spent = Duration.zero,
+  }) {
+    if (!_androidTabs) return;
+    // Reuse the same start-to-start deadline on a tab revisit, including
+    // the time already spent waiting for a slow network response.
+    final now = _pollClock.elapsed;
+    final due = now + _pollDelay(_intervalFor(read, data), spent);
+    if (read == RouterSection.traffic) {
+      _trafficPage = data;
+      final window = data.trafficWindow;
+      final series = data.series;
+      if (data.windowError == null &&
+          data.seriesError == null &&
+          window != null &&
+          series != null &&
+          window.apps.length <= 512 &&
+          window.clients.length <= 512 &&
+          series.points.length <= 1440) {
+        _nextRead[read] = due;
+      } else {
+        // A large or partially failed response is for the visible page only.
+        _nextRead.remove(read);
+      }
+      _releaseInactiveTraffic();
+      return;
+    }
+    _releaseInactiveTraffic();
+    final section = read == RouterSection.wifiRefresh
+        ? RouterSection.wifi
+        : read;
+    // The overview also reads the device and radio status. Never reuse a
+    // timestamp when a later partial read failed for that data.
+    if (data.wifiError != null || data.wifiHistoryError != null) {
+      _nextRead.remove(RouterSection.wifi);
+    }
+    final devicesReady =
+        data.devicesError == null &&
+        data.hostHintsError == null &&
+        data.localAddressesError == null &&
+        data.trafficError == null &&
+        data.summary != null;
+    if (!devicesReady) {
+      _nextRead.remove(RouterSection.devices);
+    } else if (section == RouterSection.overview) {
+      _nextRead[RouterSection.devices] =
+          now + _pollDelay(_intervalFor(RouterSection.devices, data), spent);
+    }
+    if (section == RouterSection.live) {
+      if (data.live?.ready != true || data.liveError != null) {
+        _nextRead.remove(RouterSection.overview);
+      } else if (_nextRead.containsKey(RouterSection.overview)) {
+        _nextRead[RouterSection.overview] = due;
+      }
+      return;
+    }
+    final healthy = switch (section) {
+      RouterSection.overview =>
+        (data.liveUnavailable ||
+                (data.live?.ready == true && data.liveError == null)) &&
+            data.systemError == null &&
+            data.trafficError == null,
+      RouterSection.devices => devicesReady,
+      RouterSection.wifi =>
+        data.wifiError == null && data.wifiHistoryError == null,
+      _ => false,
+    };
+    if (healthy) {
+      _nextRead[section] = due;
+    } else {
+      _nextRead.remove(section);
+    }
+  }
 
   @override
   void initState() {
@@ -374,8 +501,10 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       final background = RouterBackground(_storage);
       _background = background;
       RouterBackground.channel.setMethodCallHandler((call) async {
-        if (call.method == 'network') {
-          _networkChanged();
+        if (call.method == 'network' || call.method == 'networkReady') {
+          if (call.method == 'network' || _failures > 0 || _error != null) {
+            _networkChanged();
+          }
           return null;
         }
         if (call.method == 'stop') {
@@ -415,6 +544,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     // A manual refresh or tab switch can supersede a debounced route change.
     // Drop the old sockets even if the debounce callback never gets to run.
     final routeChanged = _networkChange?.isActive == true;
+    if (resetNetwork || routeChanged) _clearRecentReads(keepVisible: true);
     _networkChange?.cancel();
     _activeRefresh = null;
     _connecting?.close();
@@ -464,34 +594,40 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     return Duration(seconds: seconds);
   }
 
-  void _startPolling([Duration spent = Duration.zero]) {
+  Duration _intervalFor(RouterSection section, RouterSnapshot? data) =>
+      switch (section) {
+        RouterSection.overview || RouterSection.live
+            when data?.liveUnavailable != true =>
+          const Duration(seconds: 1),
+        RouterSection.wifi ||
+        RouterSection.wifiRefresh => const Duration(seconds: 5),
+        _ => const Duration(seconds: 15),
+      };
+
+  bool get _canPollLive {
+    final last = _lastFullRefresh;
+    if (_tab != 0 || _snapshot?.liveUnavailable == true || last == null) {
+      return false;
+    }
+    final elapsed = DateTime.now().difference(last);
+    return !elapsed.isNegative && elapsed < const Duration(seconds: 15);
+  }
+
+  void _startPolling({Duration spent = Duration.zero, Duration? remaining}) {
     _timer?.cancel();
     if (!_foreground || _api == null || _requiresLogin || _disconnecting) {
       return;
     }
-    final live = _tab == 0 && _snapshot?.liveUnavailable != true;
-    final interval = Duration(
-      seconds: live
-          ? 1
-          : _tab == 2
-          ? 5
-          : 15,
-    );
-    _timer = Timer(_pollDelay(interval, spent), () {
-      final last = _lastFullRefresh;
-      final elapsed = last == null ? null : DateTime.now().difference(last);
-      _refresh(
-        liveOnly:
-            live &&
-            elapsed != null &&
-            !elapsed.isNegative &&
-            elapsed < const Duration(seconds: 15),
-      );
+    final delay =
+        remaining ?? _pollDelay(_intervalFor(_section, _snapshot), spent);
+    _timer = Timer(delay, () {
+      _refresh(liveOnly: _canPollLive);
     });
   }
 
   @override
   void didHaveMemoryPressure() {
+    _clearRecentReads(keepVisible: true);
     TrafficIcon.clearCache();
     _DeviceIndex.releaseCache();
   }
@@ -503,47 +639,68 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     if (resumed == _foreground) return;
     _foreground = resumed;
     if (!resumed) {
+      // Capture the pull before cancellation can complete its Future. Even a
+      // delayed callback from the old animation must not restart on resume.
+      if (_pullInProgress || _pulledAtTop) setState(_resetPull);
       _invalidate(resetNetwork: true);
       TrafficIcon.suspendLoads();
-      _loading = false;
+      if (_loading) setState(() => _loading = false);
       return;
     }
     _background?.cancel();
-    _navigationVisible.value = true;
     _failures = 0;
     if (_requiresLogin || _disconnecting) return;
     if (_api == null) {
-      setState(() => _loading = false);
       _restore();
     } else {
-      setState(() => _checking = true);
+      // No preliminary page rebuild or background summary on a warm return.
       _refresh();
-      _readBrief(_requestVersion);
     }
   }
 
   void _selectTab(int tab) {
     _navigationVisible.value = true;
     if (_tab == tab) return;
+    _releaseInactiveTraffic(switching: true);
     setState(() {
+      _resetPull();
+      _scrollGesture = 0;
       _tab = tab;
-      _checking = _api != null;
     });
-    if (_loading || _api == null || _requiresLogin) return;
+    if (_loading ||
+        _api == null ||
+        _requiresLogin ||
+        !_foreground ||
+        _disconnecting) {
+      return;
+    }
     if (tab != 3) TrafficIcon.suspendLoads();
     _invalidate();
     _failures = 0;
+    final due = _nextRead[_section];
+    if (_androidTabs && _error == null && due != null) {
+      final remaining = due - _pollClock.elapsed;
+      if (remaining > Duration.zero) {
+        _startPolling(remaining: remaining);
+        return;
+      }
+      if (_canPollLive) {
+        _refresh(liveOnly: true);
+        return;
+      }
+    }
     _refresh();
   }
 
   Future<void> _readBrief(int version) async {
     final background = _background;
-    if (background == null || _tab != 0) return;
+    if (background == null || _tab != 0 || _snapshot != null) return;
     final brief = await background.read();
     if (brief == null ||
         !_current(version) ||
-        !_checking ||
-        (_snapshot != null && !brief.fetchedAt.isAfter(_snapshot!.fetchedAt))) {
+        !_loading ||
+        _tab != 0 ||
+        _snapshot != null) {
       return;
     }
     setState(() => _brief = brief);
@@ -576,13 +733,13 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     String password, {
     bool save = true,
   }) async {
+    _clearRecentReads();
     _invalidate();
     final version = _requestVersion;
     if (!_current(version)) return;
     if (save) TrafficIcon.suspendLoads();
     setState(() {
       _loading = true;
-      _checking = !save;
       _error = null;
       if (save) _brief = null;
     });
@@ -622,13 +779,18 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       _username = username;
       _requiresLogin = false;
       _failures = 0;
-      _lastFullRefresh = DateTime.now();
-      _liveSnapshot.value = first;
+      _lastFullRefresh = !_androidTabs || firstSection == RouterSection.overview
+          ? DateTime.now()
+          : null;
+      _rememberRead(firstSection, first);
+      final initial = _androidTabs && firstSection == RouterSection.traffic
+          ? RouterSnapshot(fetchedAt: first.fetchedAt)
+          : first;
+      _liveSnapshot.value = initial;
       setState(() {
-        _snapshot = first;
+        _snapshot = initial;
         _brief = null;
         _loading = false;
-        _checking = false;
         _error = null;
       });
       final background = _background;
@@ -646,7 +808,6 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       if (!_current(version)) return;
       setState(() {
         _loading = false;
-        _checking = false;
         _error = '$error';
       });
       if (!save && error is RouterNetworkException) {
@@ -672,6 +833,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       '$error'.contains('重新输入账号密码');
 
   void _stopAuth() {
+    _clearRecentReads();
     _requiresLogin = true;
     _timer?.cancel();
     _networkChange?.cancel();
@@ -682,13 +844,20 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _pullToRefresh() {
+  Future<void> _pullToRefresh(Key key) async {
+    if (!mounted || !_foreground || key != _refreshKey) return;
     // A pull must not disappear into a pending status-only poll.
     if (!_loading &&
         (_activeRefresh != null || _networkChange?.isActive == true)) {
       _invalidate();
     }
-    return _refresh(manual: true);
+    _pulledAtTop = true;
+    _pullInProgress = true;
+    try {
+      await _refresh(manual: true);
+    } finally {
+      if (key == _refreshKey) _pullInProgress = false;
+    }
   }
 
   Future<void> _refresh({bool liveOnly = false, bool manual = false}) async {
@@ -726,42 +895,49 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         }
         return RouterCredentials(_username, values[2]!);
       });
-      final data = await session.fetch(section, previous: _snapshot);
+      final separateTraffic = _androidTabs && section == RouterSection.traffic;
+      final data = await session.fetch(
+        section,
+        previous: separateTraffic ? _trafficPage : _snapshot,
+      );
       if (!_current(version)) return;
+      _rememberRead(section, data, spent: started.elapsed);
       _failures = 0;
-      final rebuildPage = !liveOnly || _error != null || _checking;
-      final previous = _liveSnapshot.value;
-      _snapshot = data;
-      if (rebuildPage ||
-          previous == null ||
-          !_OverviewConnection.sameDisplay(previous, data)) {
-        _liveSnapshot.value = data;
+      final rebuildPage = !liveOnly || _error != null;
+      if (!separateTraffic) {
+        final previous = _liveSnapshot.value;
+        _snapshot = data;
+        if (rebuildPage ||
+            previous == null ||
+            !_OverviewConnection.sameDisplay(previous, data)) {
+          _liveSnapshot.value = data;
+        }
       }
       if (rebuildPage) {
         setState(() {
           _brief = null;
           _error = null;
-          _checking = false;
-          if (!liveOnly) _lastFullRefresh = DateTime.now();
+          if (!liveOnly &&
+              (!_androidTabs || section == RouterSection.overview)) {
+            _lastFullRefresh = DateTime.now();
+          }
         });
       }
-      _startPolling(started.elapsed);
+      _startPolling(spent: started.elapsed);
     } catch (error) {
       if (!_current(version)) return;
       if (_authError(error)) {
         _stopAuth();
       } else {
+        _clearRecentReads(keepVisible: true);
         api.cancelPending(resetNetwork: true);
         _timer = Timer(
           _backoff(),
           () => _refresh(liveOnly: liveOnly && _failures == 1),
         );
       }
-      if (_error != '$error' || _checking) {
-        setState(() {
-          _error = '$error';
-          _checking = false;
-        });
+      if (_error != '$error') {
+        setState(() => _error = '$error');
       }
     } finally {
       if (_activeRefresh == version) _activeRefresh = null;
@@ -770,6 +946,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
 
   Future<void> _disconnect() async {
     _disconnecting = true;
+    _clearRecentReads();
     _invalidate();
     TrafficIcon.suspendLoads();
     TrafficIcon.clearCache();
@@ -798,7 +975,6 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         _brief = null;
         _error = storageError;
         _loading = false;
-        _checking = false;
         _requiresLogin = storageError != null;
         _disconnecting = false;
       });
@@ -813,6 +989,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     }
     _background?.cancel();
     _invalidate();
+    _clearRecentReads();
     _navigationVisible.dispose();
     _liveSnapshot.dispose();
     _api?.close();
@@ -857,8 +1034,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
             RouterBackground.isRecent(cached.fetchedAt, DateTime.now())
         ? cached
         : null;
-    final snapshot = _snapshot ?? brief;
+    final snapshot = _androidTabs && _tab == 3 && _trafficPage != null
+        ? _trafficPage
+        : _snapshot ?? brief;
     final apps = _tab == 3 ? snapshot?.trafficWindow?.apps : null;
+    final silentRead = _activeRefresh != null && _error == null;
+    final refreshKey = _refreshKey;
     final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     final wide =
         !isIos &&
@@ -951,10 +1132,15 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                         : NotificationListener<ScrollNotification>(
                             onNotification: _onScroll,
                             child: _PlatformRefreshable(
-                              onRefresh: _pullToRefresh,
+                              key: refreshKey,
+                              onRefresh: () => _pullToRefresh(refreshKey),
                               trailingSliver: apps == null || apps.isEmpty
                                   ? null
-                                  : _AppList(apps: apps, endpoint: _url),
+                                  : _AppList(
+                                      apps: apps,
+                                      endpoint: _url,
+                                      catalog: _androidTabs ? _tabIcons : null,
+                                    ),
                               padding: EdgeInsets.fromLTRB(
                                 16,
                                 MediaQuery.viewPaddingOf(context).top + 4,
@@ -980,12 +1166,6 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                     Icons.wifi_off_rounded,
                                     tone: _red,
                                   ),
-                                if (_checking && _error == null)
-                                  const _Notice(
-                                    '正在核对数据 · 下方是上次成功读取的状态',
-                                    Icons.sync_rounded,
-                                    loading: true,
-                                  ),
                                 if (_tab == 0)
                                   _Overview(
                                     snapshot: snapshot,
@@ -998,18 +1178,27 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                 if (_tab == 1) _Devices(snapshot: snapshot),
                                 if (_tab == 2)
                                   _Wifi(
-                                    key: const ValueKey('router-wifi-page'),
+                                    key: _wifiPageKey,
                                     snapshot: snapshot,
+                                    awaitingHistory:
+                                        silentRead &&
+                                        snapshot.wifiHistoryFetchedAt == null,
                                     current:
                                         _foreground &&
-                                        !_checking &&
                                         !_loading &&
                                         !_requiresLogin &&
                                         !_disconnecting &&
                                         _error == null &&
                                         snapshot.wifiError == null,
                                   ),
-                                if (_tab == 3) _Traffic(snapshot: snapshot),
+                                if (_tab == 3)
+                                  _Traffic(
+                                    snapshot: snapshot,
+                                    awaitingWindow:
+                                        silentRead &&
+                                        snapshot.trafficWindow == null &&
+                                        snapshot.windowError == null,
+                                  ),
                               ],
                             ),
                           ),

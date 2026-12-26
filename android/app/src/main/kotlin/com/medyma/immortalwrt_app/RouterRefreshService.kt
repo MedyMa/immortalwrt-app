@@ -18,13 +18,30 @@ class RouterRefreshService : JobService() {
         const val CHANNEL = "com.medyma.immortalwrt/router-refresh"
         private const val ID = 17403
         private const val INTERVAL = 15 * 60 * 1000L
-        var interactive: MethodChannel? = null
-        var visible = false
+        private var interactive: MethodChannel? = null
+        private var visible: MethodChannel? = null
         private var active: RouterRefreshService? = null
 
-        fun foreground() {
-            visible = true
+        fun attach(channel: MethodChannel) {
+            interactive = channel
+        }
+
+        fun foreground(channel: MethodChannel) {
+            interactive = channel
+            visible = channel
             active?.finish(interrupted = true)
+        }
+
+        fun background(channel: MethodChannel) {
+            if (visible === channel) visible = null
+        }
+
+        fun detach(channel: MethodChannel) {
+            // Do not let an old activity clear a newly attached engine or
+            // keep a job waiting for a reply from a destroyed messenger.
+            background(channel)
+            active?.takeIf { it.bridge === channel }?.finish(interrupted = true)
+            if (interactive === channel) interactive = null
         }
 
         fun schedule(context: Context, enabled: Boolean) {
@@ -49,7 +66,7 @@ class RouterRefreshService : JobService() {
     private val deadline = Runnable { finish(interrupted = true) }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        if (visible || active != null) return false
+        if (visible != null || active != null) return false
         task = params
         active = this
         handler.postDelayed(deadline, 22000L)
@@ -93,7 +110,13 @@ class RouterRefreshService : JobService() {
         handler.post {
             if (task !== params) return@post
             finish()
-            if (result == "stop") schedule(applicationContext, false)
+            if (result == "stop") {
+                try {
+                    schedule(applicationContext, false)
+                } catch (_: RuntimeException) {
+                    // A revoked scope is also checked before the next login.
+                }
+            }
         }
     }
 
@@ -102,15 +125,27 @@ class RouterRefreshService : JobService() {
         task = null
         active = null
         handler.removeCallbacks(deadline)
-        if (headless != null) {
-            bridge?.setMethodCallHandler(null)
-            headless?.destroy()
-            headless = null
-        } else if (interrupted && bridge === interactive) {
-            bridge?.invokeMethod("stop", null)
-        }
+        val engine = headless
+        val channel = bridge
+        headless = null
         bridge = null
-        if (!stopped) jobFinished(current, false)
+        try {
+            if (engine != null) {
+                try {
+                    channel?.setMethodCallHandler(null)
+                } finally {
+                    engine.destroy()
+                }
+            } else if (interrupted) {
+                try {
+                    channel?.invokeMethod("stop", null)
+                } catch (_: IllegalStateException) {
+                    // The interactive engine may already have detached.
+                }
+            }
+        } finally {
+            if (!stopped) jobFinished(current, false)
+        }
     }
 
     override fun onStopJob(params: JobParameters): Boolean {

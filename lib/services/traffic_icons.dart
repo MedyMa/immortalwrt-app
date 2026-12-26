@@ -5,6 +5,62 @@ import 'package:http/http.dart' as http;
 
 import 'website_host.dart';
 
+/// One foreground connection. Coalesce the four index requests across short
+/// tab visits, including visits while the first request is still pending.
+class TrafficCatalogCache {
+  Uri? _endpoint;
+  http.Client? _client;
+  Future<TrafficIcons>? _result;
+  final _age = Stopwatch();
+
+  Duration get age => _age.elapsed;
+
+  void clear() {
+    _endpoint = null;
+    _result = null;
+    _client?.close();
+    _client = null;
+    _age.stop();
+  }
+
+  Future<TrafficIcons> load(Uri endpoint) {
+    final previous = _endpoint == endpoint ? _result : null;
+    if (previous != null && _age.elapsed < const Duration(minutes: 1)) {
+      return previous;
+    }
+    clear();
+    _endpoint = endpoint;
+    _age
+      ..reset()
+      ..start();
+    final client = http.Client();
+    _client = client;
+    final request = previous == null
+        ? TrafficIcons.load(endpoint, client: client)
+        : previous.then((icons) => icons.refreshWebsites(client: client));
+    var retain = false;
+    final result = request
+        .then((icons) {
+          final count =
+              icons.websites.length +
+              icons.domains.length +
+              icons.slugs.length +
+              icons.cachedSlugs.length;
+          retain = count > 0 && count <= 4096;
+          return icons;
+        })
+        .whenComplete(() {
+          if (identical(_client, client)) {
+            if (!retain) _result = null;
+            _client = null;
+            client.close();
+          }
+        });
+    _result = result;
+    return result;
+  }
+}
+
 class TrafficIcons {
   TrafficIcons._(
     this.baseUrl,
@@ -158,10 +214,10 @@ class TrafficIcons {
     }
   }
 
-  Future<TrafficIcons> refreshWebsites() async {
+  Future<TrafficIcons> refreshWebsites({http.Client? client}) async {
     // Recover the complete catalog after an initial offline/upgrade failure.
     if (slugs.isEmpty) {
-      final recovered = await TrafficIcons.load(baseUrl);
+      final recovered = await TrafficIcons.load(baseUrl, client: client);
       return TrafficIcons._(
         baseUrl,
         recovered.slugs,
@@ -170,15 +226,19 @@ class TrafficIcons {
         recovered.cachedSlugs.isEmpty ? cachedSlugs : recovered.cachedSlugs,
       );
     }
-    final client = http.Client();
+    final httpClient = client ?? http.Client();
     try {
       final texts = await Future.wait([
         _read(
-          client,
+          httpClient,
           baseUrl.resolve('/traffic-site-icons/websites.tsv'),
           4 * 1024 * 1024,
         ),
-        _read(client, baseUrl.resolve('/traffic-icons/index.txt'), 128 * 1024),
+        _read(
+          httpClient,
+          baseUrl.resolve('/traffic-icons/index.txt'),
+          128 * 1024,
+        ),
       ]);
       final sites = texts[0] == null ? websites : _websiteIndex(texts[0]!);
       final apps = texts[1] == null ? cachedSlugs : _index(texts[1]!);
@@ -194,7 +254,7 @@ class TrafficIcons {
             : apps,
       );
     } finally {
-      client.close();
+      if (client == null) httpClient.close();
     }
   }
 

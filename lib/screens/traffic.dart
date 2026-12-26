@@ -5,8 +5,9 @@ part of '../main.dart';
 // ---------------------------------------------------------------------------
 
 class _Traffic extends StatelessWidget {
-  const _Traffic({required this.snapshot});
+  const _Traffic({required this.snapshot, required this.awaitingWindow});
   final RouterSnapshot snapshot;
+  final bool awaitingWindow;
 
   @override
   Widget build(BuildContext context) {
@@ -43,7 +44,7 @@ class _Traffic extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 summary == null
-                    ? '未获取到 Traffic App 采集数据'
+                    ? (awaitingWindow ? '—' : '未获取到 Traffic App 采集数据')
                     : '来源 ${summary.headlineSource}',
                 style: _bodyStyle(context),
               ),
@@ -97,7 +98,10 @@ class _Traffic extends StatelessWidget {
                 padding: EdgeInsets.zero,
               ),
               const SizedBox(height: 10),
-              _TrafficChart(series: series),
+              if (awaitingWindow && series == null)
+                const SizedBox(height: 150)
+              else
+                _TrafficChart(series: series),
               const SizedBox(height: 10),
               const _Legend(),
             ],
@@ -119,7 +123,7 @@ class _Traffic extends StatelessWidget {
         ],
         const SizedBox(height: 20),
         _SectionHeader(title: '应用与站点', trail: attributedText),
-        if (apps.isEmpty)
+        if (apps.isEmpty && !awaitingWindow)
           _Card(child: Text('暂无可识别的应用流量。', style: _bodyStyle(context))),
       ],
     );
@@ -127,10 +131,11 @@ class _Traffic extends StatelessWidget {
 }
 
 class _AppList extends StatefulWidget {
-  const _AppList({required this.apps, required this.endpoint});
+  const _AppList({required this.apps, required this.endpoint, this.catalog});
 
   final List<TrafficApp> apps;
   final String endpoint;
+  final TrafficCatalogCache? catalog;
 
   @override
   State<_AppList> createState() => _AppListState();
@@ -149,17 +154,23 @@ class _AppListState extends State<_AppList> {
   @override
   void didUpdateWidget(covariant _AppList oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.endpoint != widget.endpoint) {
+    if (oldWidget.endpoint != widget.endpoint ||
+        widget.catalog != oldWidget.catalog) {
       _loadIcons();
     } else if (DateTime.now().difference(_iconsLoadedAt).inSeconds >= 60) {
       _iconsLoadedAt = DateTime.now();
-      _icons = _icons.then((catalog) => catalog.refreshWebsites());
+      _icons =
+          widget.catalog?.load(Uri.parse(widget.endpoint)) ??
+          _icons.then((catalog) => catalog.refreshWebsites());
     }
   }
 
   void _loadIcons() {
-    _iconsLoadedAt = DateTime.now();
-    _icons = TrafficIcons.load(Uri.parse(widget.endpoint));
+    final endpoint = Uri.parse(widget.endpoint);
+    _icons = widget.catalog?.load(endpoint) ?? TrafficIcons.load(endpoint);
+    _iconsLoadedAt = DateTime.now().subtract(
+      widget.catalog?.age ?? Duration.zero,
+    );
   }
 
   @override

@@ -490,17 +490,11 @@ class _InfoRow extends StatelessWidget {
 
 /// Explicit warning / unavailable banner. Never silently hides a failure.
 class _Notice extends StatelessWidget {
-  const _Notice(
-    this.message,
-    this.icon, {
-    this.tone = _amber,
-    this.loading = false,
-  });
+  const _Notice(this.message, this.icon, {this.tone = _amber});
 
   final String message;
   final IconData icon;
   final Color tone;
-  final bool loading;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -518,9 +512,7 @@ class _Notice extends StatelessWidget {
               color: tone.withValues(alpha: 0.14),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: loading && Theme.of(context).platform == TargetPlatform.iOS
-                ? const CupertinoActivityIndicator(radius: 8.5)
-                : Icon(icon, size: 17, color: tone),
+            child: Icon(icon, size: 17, color: tone),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -623,7 +615,7 @@ class _EmptyConnection extends StatelessWidget {
               Column(
                 children: [
                   if (Theme.of(context).platform == TargetPlatform.iOS)
-                    const CupertinoActivityIndicator(radius: 14)
+                    const _IosActivityIndicator(diameter: 28)
                   else
                     const CircularProgressIndicator(),
                   const SizedBox(height: 12),
