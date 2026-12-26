@@ -33,6 +33,10 @@ def run(args, timeout=60, deadline=None, **kwargs):
         print(f"Command elapsed: {time.monotonic() - started:.1f}s", flush=True)
 
 
+class PreviewCaptureError(ValueError):
+    """The simulator returned an invalid image for an acknowledged page."""
+
+
 class PreviewFrameError(RuntimeError):
     """The active preview could not paint the requested page and theme."""
 
@@ -328,7 +332,10 @@ def capture_page(device, marker, gallery, tab, appearance, out, page_deadline, c
                 timeout=60 if (cold_start or attempt) else 45, deadline=page_deadline)
             validation_started = time.monotonic()
             print(f"Validating {appearance} page {tab} PNG", flush=True)
-            validate_screenshot(pending, deadline=page_deadline)
+            try:
+                validate_screenshot(pending, deadline=page_deadline)
+            except (ValueError, zlib.error, FileNotFoundError) as error:
+                raise PreviewCaptureError(str(error)) from error
             if time.monotonic() >= page_deadline:
                 raise TimeoutError(f"Screenshot validation exceeded capture deadline: {appearance} page {tab}")
             pending.replace(out / f"ios-{appearance}-{tab}.png")
@@ -344,15 +351,28 @@ def capture_page(device, marker, gallery, tab, appearance, out, page_deadline, c
             pending.unlink(missing_ok=True)
 
 
-def render(out=Path("ios-native-pages")):
-    deadline = time.monotonic() + SETUP_SECONDS
+def render(out=Path("ios-native-pages"), *, recover=False):
+    # Only files validated and atomically published in this invocation survive
+    # a simulator restart. Never reuse an earlier workflow's screenshots.
+    out.mkdir(exist_ok=True)
+    for path in out.glob("ios-*.png"):
+        path.unlink()
+    stop = time.monotonic() + 38 * 60
+    try:
+        render_device(out, stop)
+    except (TimeoutError, PreviewFrameError, PreviewCaptureError,
+            subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if not recover or time.monotonic() >= stop:
+            raise
+        print(f"Simulator interrupted ({error}); resuming on one fresh device", flush=True)
+        render_device(out, stop)
+
+
+def render_device(out, stop):
+    deadline = min(stop, time.monotonic() + SETUP_SECONDS)
     session = out.parent / SESSION_NAME
     device = None
     phase = "simulator setup"
-    out.mkdir(exist_ok=True)
-    # Prevent artifacts from previous invocations being presented as fresh pages.
-    for path in out.glob("ios-*.png"):
-        path.unlink()
     try:
         device, identity, created = acquire_device(session, deadline)
         if created:
@@ -364,21 +384,25 @@ def render(out=Path("ios-native-pages")):
         marker = Path(container) / "Documents/ios-preview-ready.json"
         run(["xcrun", "simctl", "status_bar", device, "override", "--time", "9:41",
              "--batteryState", "charged", "--batteryLevel", "100"], deadline=deadline)
+        running = False
         for appearance in ("light", "dark"):
+            missing = [tab for tab in range(7) if not (out / f"ios-{appearance}-{tab}.png").exists()]
+            if not missing:
+                continue
             # Installation and a slow light gallery must not starve later
             # captures. Never extend this deadline during retries.
-            deadline = time.monotonic() + RENDER_SECONDS
+            deadline = min(stop, time.monotonic() + RENDER_SECONDS)
             phase = f"{appearance} appearance"
-            if appearance == "dark":
+            if running:
                 # The light gallery ends with a native/modal sheet. Do not
                 # deliver a native appearance change into the old hierarchy.
                 # Start a fresh process only after the requested style is set.
                 run(["xcrun", "simctl", "terminate", device, BUNDLE],
                     timeout=30, deadline=deadline)
             run(["xcrun", "simctl", "ui", device, "appearance", appearance], deadline=deadline)
-            for tab in range(7):
+            for tab in missing:
                 phase = f"{appearance} page {tab} readiness"
-                cold_start = tab == 0
+                cold_start = tab == missing[0]
                 # A slow frame acknowledgement must not consume the screenshot
                 # budget. The appearance deadline still caps both phases.
                 ready_started = time.monotonic()
@@ -399,6 +423,7 @@ def render(out=Path("ios-native-pages")):
                     recovery_deadline = min(deadline, time.monotonic() + RECOVERY_SECONDS)
                     gallery = launch_preview(device, marker, tab, appearance, recovery_deadline)
                     cold_start = True
+                running = True
                 ready_elapsed = time.monotonic() - ready_started
                 phase = f"{appearance} page {tab} capture and validation"
                 capture_deadline = min(deadline, time.monotonic() + CAPTURE_SECONDS)
@@ -409,7 +434,7 @@ def render(out=Path("ios-native-pages")):
                              capture_deadline, cold_start)
     except Exception as error:
         if __name__ == "__main__":
-            print(f"::error::iOS preview failed during {phase} ({type(error).__name__}), "
+            print(f"iOS preview failed during {phase} ({type(error).__name__}), "
                   f"{max(0, deadline - time.monotonic()):.1f}s remaining in phase budget", flush=True)
         raise
     finally:
@@ -425,4 +450,8 @@ if __name__ == "__main__":
     if args.prepare_device:
         prepare_device()
     else:
-        render()
+        try:
+            render(recover=True)
+        except Exception as error:
+            print(f"::error::Native preview failed: {type(error).__name__}: {error}", flush=True)
+            raise

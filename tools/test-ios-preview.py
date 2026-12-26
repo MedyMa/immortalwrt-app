@@ -83,8 +83,8 @@ class PreparationTests(unittest.TestCase):
             "run: flutter pub get", "run: python3 tools/prepare-ios-preview.py",
             "run: flutter analyze --no-pub --fatal-infos",
             "run: python3 tools/prepare-ios-preview.py --build", "name: ios-preview-build-logs",
-            "run: python3 tools/render-ios-preview.py --prepare-device",
-            "run: python3 tools/render-ios-preview.py", "name: ios-native-pages",
+            "run: flutter test --no-pub tools/ios_preview_gallery_test.dart",
+            "tee ios-preview-diagnostics/setup.log", "tee ios-preview-diagnostics/render.log", "name: ios-native-pages",
         )]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("if: always()", steps[order[-1]])
@@ -677,6 +677,38 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(len(requests), 2)
             self.assertEqual(requests[0]["session"], requests[1]["session"])
             self.assertNotEqual(requests[0]["nonce"], requests[1]["nonce"])
+
+    def test_recover_dark_capture_without_reusing_old_files_or_repeating_light(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory)
+            out = Path(directory) / "out"
+            out.mkdir()
+            (out / "ios-dark-6.png").write_bytes(b"stale")
+            def stalled(args, **kwargs):
+                if (simctl_action(args) == "io" and "dark-3-" in args[-1]
+                        and sum(simctl_action(c) == "create" for c in calls) == 1):
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return fake(args, **kwargs)
+            with patch.object(render, "run", side_effect=stalled):
+                render.render(out, recover=True)
+            self.assertEqual(len(list(out.glob("ios-*.png"))), 14)
+            self.assertNotEqual((out / "ios-dark-6.png").read_bytes(), b"stale")
+            self.assertEqual(sum(simctl_action(c) == "delete" for c in calls), 2)
+            self.assertEqual(sum(simctl_action(c) == "terminate" for c in calls), 1)
+            self.assertEqual(sum(r["appearance"] == "light" for r in self.requests), 7)
+            self.assertEqual([r["tab"] for r in self.requests[-4:]], [3, 4, 5, 6])
+            self.assertNotEqual(self.requests[-5]["session"], self.requests[-4]["session"])
+
+    def test_recovery_stops_after_second_blank_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, calls = self.simulated(directory, failure="black")
+            out = Path(directory) / "out"
+            with patch.object(render, "run", side_effect=fake):
+                with self.assertRaisesRegex(render.PreviewCaptureError, "black or blank"):
+                    render.render(out, recover=True)
+            self.assertEqual(sum(simctl_action(c) == "create" for c in calls), 2)
+            self.assertEqual(sum(simctl_action(c) == "delete" for c in calls), 2)
+            self.assertEqual(list(out.glob("*.png")), [])
 
     def test_persistent_capture_timeout_does_not_publish_or_advance(self):
         with tempfile.TemporaryDirectory() as directory:
