@@ -72,7 +72,10 @@ def inject(source, anchor, body, label, trailing=""):
     return replace_once(source, anchor, block + anchor, label)
 
 
-DART_LOADER = """  Future<void> _loadPreview() async {
+DART_LOADER = """  Future<void>? _previewTask;
+  Future<void> _restore() => _previewTask ??= _loadPreview();
+
+  Future<void> _loadPreview() async {
     const channel = MethodChannel('com.medyma.immortalwrt/preview');
     final config = await channel.invokeMapMethod<String, dynamic>('configuration');
     final tab = config!['tab'] as int;
@@ -186,15 +189,16 @@ def prepare(root):
     fixture = (root / "tools/ios_preview_fixture.dart").read_text(encoding="utf-8")
     dart = inject(dart, "import 'models/router_models.dart';",
                   "import 'ios_preview_fixture.dart';", "fixture-import")
-    dart = inject(dart, "  Future<void> _restore()", DART_LOADER, "loader",
+    # Startup, network changes and resume all use the same restore entry.
+    # Route them to one fixture task per State, including a detached iOS launch.
+    original = "  Future<void> _restore() async {"
+    saved = "  Future<void> _restoreSavedSession() async {"
+    if saved not in dart:
+        dart = replace_once(dart, original, saved, "preview init")
+    elif original in dart or "// IOS_PREVIEW_BEGIN loader" not in dart:
+        raise ValueError("preview init: partial or ambiguous injection")
+    dart = inject(dart, saved, DART_LOADER, "loader",
                   trailing="  // ignore: unused_element\n")
-    original = "    _restore();"
-    replacement = "    _loadPreview(); // IOS_PREVIEW_INIT"
-    if "IOS_PREVIEW_INIT" in dart:
-        if dart.count(replacement) != 1 or original in dart:
-            raise ValueError("preview init: partial or ambiguous injection")
-    else:
-        dart = replace_once(dart, original, replacement, "preview init")
     swift = inject(swift, "  func didInitializeImplicitFlutterEngine",
                    "  private var previewChannel: FlutterMethodChannel?", "channel-property")
     swift = inject(swift, "    registrar.register(SystemTabBarFactory",

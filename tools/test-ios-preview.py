@@ -136,6 +136,7 @@ class PreparationTests(unittest.TestCase):
     def test_current_sources_prepare_twice_identically(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.fixture(directory)
+            source = (root / "lib/main.dart").read_text(encoding="utf-8")
             prepare.prepare(root)
             paths = list(root.rglob("*.*"))
             first = {p: p.read_bytes() for p in paths}
@@ -143,6 +144,11 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(first, {p: p.read_bytes() for p in paths})
             dart = (root / "lib/main.dart").read_text(encoding="utf-8")
             self.assertEqual(dart.count("Future<void> _loadPreview()"), 1)
+            self.assertEqual(dart.count("_restore();"), source.count("_restore();"))
+            self.assertIn("if (_foreground) _restore();", dart)
+            self.assertEqual(dart.count("Future<void> _restore()"), 1)
+            self.assertIn("_restore() => _previewTask ??= _loadPreview();", dart)
+            self.assertEqual(dart.count("_restoreSavedSession"), 1)
             self.assertIn("await WidgetsBinding.instance.endOfFrame", dart)
             self.assertIn("'nonce': config['nonce']", dart)
             self.assertIn("if (tab == 4)", dart)
@@ -161,6 +167,19 @@ class PreparationTests(unittest.TestCase):
             swift = (root / "ios/Runner/AppDelegate.swift").read_text()
             self.assertIn('config["session"] as? String == session', swift)
             self.assertIn('payload["nonce"] as? String == nonce', swift)
+
+    def test_ambiguous_restore_or_partial_rename_rejected_before_writes(self):
+        for extra in ("", "SavedSession"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                root = self.fixture(directory)
+                path = root / "lib/main.dart"
+                source = path.read_text(encoding="utf-8")
+                source += "\n  Future<void> _restore" + extra + "() async {}\n"
+                path.write_text(source, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "preview init"):
+                    prepare.prepare(root)
+                self.assertEqual(path.read_text(encoding="utf-8"), source)
+                self.assertFalse((root / "lib/ios_preview_fixture.dart").exists())
 
     def test_missing_swift_anchor_fails_before_any_writes(self):
         with tempfile.TemporaryDirectory() as directory:
