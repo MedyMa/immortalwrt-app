@@ -8,27 +8,34 @@ import 'website_host.dart';
 /// One foreground connection. Coalesce the four index requests across short
 /// tab visits, including visits while the first request is still pending.
 class TrafficCatalogCache {
+  static const _lifetime = Duration(minutes: 1);
   Uri? _endpoint;
   http.Client? _client;
   Future<TrafficIcons>? _result;
+  // A mounted list can retain a completed result after clear(). Keep its
+  // freshness clock running until a new request replaces it.
   final _age = Stopwatch();
+  bool _interrupted = false;
 
-  Duration get age => _age.elapsed;
+  bool get needsRefresh => _interrupted || _age.elapsed >= _lifetime;
 
   void clear() {
+    // A visible list may still hold the Future after the client is closed.
+    // Keep the retry pending across repeated clears until the next load.
+    if (_client != null) _interrupted = true;
     _endpoint = null;
     _result = null;
     _client?.close();
     _client = null;
-    _age.stop();
   }
 
   Future<TrafficIcons> load(Uri endpoint) {
     final previous = _endpoint == endpoint ? _result : null;
-    if (previous != null && _age.elapsed < const Duration(minutes: 1)) {
+    if (previous != null && !needsRefresh) {
       return previous;
     }
     clear();
+    _interrupted = false;
     _endpoint = endpoint;
     _age
       ..reset()

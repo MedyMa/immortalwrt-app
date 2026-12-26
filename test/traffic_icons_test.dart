@@ -1,7 +1,50 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:immortalwrt_app/services/traffic_icons.dart';
 
 void main() {
+  test(
+    'interrupted icon catalogs retry once and ignore late completion',
+    () async {
+      final catalog = TrafficCatalogCache();
+      final endpoint = Uri.parse('https://router.example.com');
+      final first = Completer<void>();
+      var clients = 0;
+      await http.runWithClient(
+        () async {
+          final abandoned = catalog.load(endpoint);
+          expect(catalog.load(endpoint), same(abandoned));
+          catalog.clear();
+          catalog.clear();
+          expect(catalog.needsRefresh, isTrue);
+          final replacement = catalog.load(endpoint);
+          expect(catalog.needsRefresh, isFalse);
+          expect(catalog.load(endpoint), same(replacement));
+          await replacement;
+          first.complete();
+          await abandoned;
+          expect(catalog.load(endpoint), same(replacement));
+          expect(clients, 2);
+          catalog.clear();
+          expect(catalog.needsRefresh, isFalse);
+        },
+        () {
+          final id = ++clients;
+          return MockClient((request) async {
+            if (id == 1) await first.future;
+            return http.Response(
+              request.url.path.endsWith('/index.txt') ? 'github\n' : '',
+              200,
+            );
+          });
+        },
+      );
+    },
+  );
+
   test(
     'static SVG cache stays same-origin with version and rejects other files',
     () {

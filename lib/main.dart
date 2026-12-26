@@ -306,25 +306,37 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   Key _refreshKey = UniqueKey();
   bool _pullInProgress = false;
   bool _pulledAtTop = false;
+  Timer? _pullSettle;
   final _wifiPageKey = GlobalKey();
 
   void _resetPull() {
+    _pullSettle?.cancel();
     _refreshKey = UniqueKey();
     _pulledAtTop = false;
     _pullInProgress = false;
+  }
+
+  // Material can still be snapping (150 ms) or dismissing (200 ms) after
+  // ScrollEnd or the request completes. Do not mark a settled page as pulling
+  // indefinitely just because the user stayed at the top.
+  void _settlePull() {
+    _pullSettle?.cancel();
+    _pullSettle = Timer(const Duration(milliseconds: 250), () {
+      _pulledAtTop = false;
+    });
   }
 
   bool _onScroll(ScrollNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
       return false;
     }
-    // ScrollEnd can precede Android's onRefresh while the indicator snaps
-    // into place. Keep the pull marked until we move away from the top.
     if (notification.metrics.pixels > notification.metrics.minScrollExtent) {
       _pulledAtTop = false;
     }
     if (notification is ScrollStartNotification) {
       _scrollGesture = 0;
+    } else if (notification is ScrollEndNotification) {
+      if (_pulledAtTop && !_pullInProgress) _settlePull();
     } else {
       final double delta;
       final bool userDrag;
@@ -342,6 +354,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
             (notification is OverscrollNotification ||
                 notification.metrics.pixels <
                     notification.metrics.minScrollExtent)) {
+          _pullSettle?.cancel();
           _pulledAtTop = true;
         }
         if (delta.sign != _scrollGesture.sign) _scrollGesture = 0;
@@ -391,8 +404,9 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _androidTabs = Theme.of(context).platform == TargetPlatform.android;
-    if (!_androidTabs) _clearRecentReads();
+    final android = Theme.of(context).platform == TargetPlatform.android;
+    if (_androidTabs != android) _clearRecentReads();
+    _androidTabs = android;
   }
 
   void _clearRecentReads({bool keepVisible = false}) {
@@ -733,7 +747,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     String password, {
     bool save = true,
   }) async {
-    _clearRecentReads();
+    _clearRecentReads(keepVisible: true);
     _invalidate();
     final version = _requestVersion;
     if (!_current(version)) return;
@@ -761,8 +775,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         // even if the OS suspends us midway through the secure writes.
         _api?.close();
         _api = null;
+        _clearRecentReads();
         _liveSnapshot.value = null;
-        setState(() => _snapshot = null);
+        setState(() {
+          _resetPull();
+          _snapshot = null;
+        });
         await _serialize(() async {
           await background?.disable();
           await storage.delete(key: 'router_password');
@@ -851,12 +869,16 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         (_activeRefresh != null || _networkChange?.isActive == true)) {
       _invalidate();
     }
+    _pullSettle?.cancel();
     _pulledAtTop = true;
     _pullInProgress = true;
     try {
       await _refresh(manual: true);
     } finally {
-      if (key == _refreshKey) _pullInProgress = false;
+      if (mounted && key == _refreshKey) {
+        _pullInProgress = false;
+        if (_pulledAtTop) _settlePull();
+      }
     }
   }
 
@@ -946,6 +968,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
 
   Future<void> _disconnect() async {
     _disconnecting = true;
+    _resetPull();
     _clearRecentReads();
     _invalidate();
     TrafficIcon.suspendLoads();
@@ -984,6 +1007,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _pullSettle?.cancel();
     if (_background != null) {
       RouterBackground.channel.setMethodCallHandler(null);
     }
@@ -1039,6 +1063,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         : _snapshot ?? brief;
     final apps = _tab == 3 ? snapshot?.trafficWindow?.apps : null;
     final silentRead = _activeRefresh != null && _error == null;
+    final current =
+        _foreground &&
+        !_loading &&
+        !_requiresLogin &&
+        !_disconnecting &&
+        _error == null;
     final refreshKey = _refreshKey;
     final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     final wide =
@@ -1137,9 +1167,11 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                               trailingSliver: apps == null || apps.isEmpty
                                   ? null
                                   : _AppList(
+                                      key: ValueKey(_url),
                                       apps: apps,
                                       endpoint: _url,
-                                      catalog: _androidTabs ? _tabIcons : null,
+                                      catalog: _tabIcons,
+                                      allowLoad: current && _api != null,
                                     ),
                               padding: EdgeInsets.fromLTRB(
                                 16,
@@ -1184,12 +1216,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                         silentRead &&
                                         snapshot.wifiHistoryFetchedAt == null,
                                     current:
-                                        _foreground &&
-                                        !_loading &&
-                                        !_requiresLogin &&
-                                        !_disconnecting &&
-                                        _error == null &&
-                                        snapshot.wifiError == null,
+                                        current && snapshot.wifiError == null,
                                   ),
                                 if (_tab == 3)
                                   _Traffic(

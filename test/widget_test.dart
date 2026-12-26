@@ -765,6 +765,41 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('$platform keeps a settled pull at the top across resume', (
+      tester,
+    ) async {
+      final api = _PullRefreshApi();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: platform),
+          home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final scroll = find.byKey(const ValueKey('router-page-scroll'));
+      final element = tester.element(scroll);
+      await tester.timedDrag(
+        scroll,
+        const Offset(0, 400),
+        const Duration(milliseconds: 500),
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(
+        api.sections.where((s) => s == RouterSection.overview),
+        hasLength(2),
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      api.gate = Completer<RouterSnapshot>();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(tester.element(scroll), same(element));
+      expectSilentResume();
+      await api.release();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('$platform discards an interrupted pull on resume', (
       tester,
     ) async {

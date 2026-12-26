@@ -131,19 +131,25 @@ class _Traffic extends StatelessWidget {
 }
 
 class _AppList extends StatefulWidget {
-  const _AppList({required this.apps, required this.endpoint, this.catalog});
+  const _AppList({
+    required super.key,
+    required this.apps,
+    required this.endpoint,
+    required this.catalog,
+    required this.allowLoad,
+  });
 
   final List<TrafficApp> apps;
   final String endpoint;
-  final TrafficCatalogCache? catalog;
+  final TrafficCatalogCache catalog;
+  final bool allowLoad;
 
   @override
   State<_AppList> createState() => _AppListState();
 }
 
 class _AppListState extends State<_AppList> {
-  late Future<TrafficIcons> _icons;
-  DateTime _iconsLoadedAt = DateTime.now();
+  Future<TrafficIcons>? _icons;
 
   @override
   void initState() {
@@ -154,23 +160,14 @@ class _AppListState extends State<_AppList> {
   @override
   void didUpdateWidget(covariant _AppList oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.endpoint != widget.endpoint ||
-        widget.catalog != oldWidget.catalog) {
-      _loadIcons();
-    } else if (DateTime.now().difference(_iconsLoadedAt).inSeconds >= 60) {
-      _iconsLoadedAt = DateTime.now();
-      _icons =
-          widget.catalog?.load(Uri.parse(widget.endpoint)) ??
-          _icons.then((catalog) => catalog.refreshWebsites());
-    }
+    _loadIcons();
   }
 
   void _loadIcons() {
-    final endpoint = Uri.parse(widget.endpoint);
-    _icons = widget.catalog?.load(endpoint) ?? TrafficIcons.load(endpoint);
-    _iconsLoadedAt = DateTime.now().subtract(
-      widget.catalog?.age ?? Duration.zero,
-    );
+    if (!widget.allowLoad) return;
+    if (_icons == null || widget.catalog.needsRefresh) {
+      _icons = widget.catalog.load(Uri.parse(widget.endpoint));
+    }
   }
 
   @override
