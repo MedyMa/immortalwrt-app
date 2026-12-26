@@ -471,8 +471,14 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('流量').last);
       await tester.pumpAndSettle();
-      final peak = find.text('峰值 2.0 KiB/s');
-      expect(tester.widget<Text>(peak).maxLines, 1);
+      expect(find.text('Mbps'), findsOneWidget);
+      expect(find.text('现在'), findsNothing);
+      expect(find.textContaining(RegExp(r'^\d{2}:\d{2}$')), findsNWidgets(2));
+      expect(find.text('下载'), findsOneWidget);
+      expect(find.text('上传'), findsOneWidget);
+      expect(find.textContaining('峰值'), findsNothing);
+      expect(find.textContaining('60 秒'), findsNothing);
+      expect(find.textContaining('1 秒'), findsNothing);
       expect(find.text('流量明细'), findsNothing);
       expect(find.text('GitHub'), findsOneWidget);
       expect(find.text('145 B'), findsWidgets);

@@ -537,7 +537,7 @@ class _Notice extends StatelessWidget {
   );
 }
 
-/// Download / upload legend shared by both charts.
+/// The traffic chart uses the same direction colors as the WAN summary.
 class _Legend extends StatelessWidget {
   const _Legend();
 
@@ -558,25 +558,6 @@ class _Legend extends StatelessWidget {
         const SizedBox(width: 6),
         Text('上传', style: style),
       ],
-    );
-  }
-}
-
-/// Chart frame with an explicit placeholder when no series was returned.
-class _TrafficChart extends StatelessWidget {
-  const _TrafficChart({required this.series});
-
-  final TrafficSeries? series;
-
-  @override
-  Widget build(BuildContext context) {
-    final points = series?.points ?? const <TrafficPoint>[];
-    return SizedBox(
-      height: 150,
-      width: double.infinity,
-      child: points.length > 1
-          ? CustomPaint(painter: _SeriesPainter(points))
-          : Center(child: Text('暂无趋势数据', style: _bodyStyle(context))),
     );
   }
 }

@@ -465,7 +465,11 @@ class RouterApi {
       live: liveData == null ? previous?.live : LiveRate.fromJson(liveData),
       series: seriesData == null
           ? previous?.series
-          : TrafficSeries.fromJson(seriesData, now: historyTime),
+          : TrafficSeries.fromJson(
+              seriesData,
+              now: historyTime,
+              routerUtcOffset: _routerUtcOffset,
+            ),
       radios: wifiData == null
           ? previous?.radios ?? const []
           : WifiRadio.parseAll(wifiData),

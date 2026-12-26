@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immortalwrt_app/models/router_models.dart';
+import 'package:immortalwrt_app/models/traffic_plot.dart';
 
 // Synthetic counters run through luci-app-traffic 2.0.1 live.sh, get_live,
 // get_series and get_hourly_chunk (decoded).
@@ -138,6 +139,70 @@ void main() {
     expect(series.points, hasLength(2));
     expect(series.samplePeak, 450);
     expect(series.peakBytesPerSecond, 1000);
+  });
+
+  test('Plot scales interval Mbps by timestamp without joining outages', () {
+    const minuteAtOneMbps = 60 * 125000;
+    final series = TrafficSeries.fromJson({
+      'interval': 60,
+      'points': [
+        [1800000000, 0, 0],
+        [
+          1800000060,
+          120 * minuteAtOneMbps,
+          10 * minuteAtOneMbps,
+          250000000,
+          0,
+          1,
+        ],
+        [1800000060, 0, 0],
+        [1800000300, 0, 0],
+      ],
+    });
+    final plot = TrafficPlot.fromSeries(series)!;
+    expect(plot.ticks, ['200', '150', '100', '50', '0']);
+    expect(plot.download, hasLength(2));
+    expect(plot.download.first, hasLength(8));
+    expect(plot.download.first[6], closeTo(0.2, 1e-9));
+    expect(plot.download.first.last, closeTo(0.4, 1e-9));
+    expect(plot.upload.first.last, closeTo(0.95, 1e-9));
+    expect(plot.download.last, [1.0, 1.0]);
+    expect(series.samplePeak, 250000000);
+  });
+
+  test('Day axis shows actual endpoint times across router midnight', () {
+    final end = DateTime.utc(2026, 12, 26, 8, 30);
+    final epoch = end.millisecondsSinceEpoch ~/ 1000;
+    final plot = TrafficPlot.fromSeries(
+      TrafficSeries.fromJson({
+        'interval': 60,
+        'points': [
+          [epoch - 86340, 0, 0],
+          [epoch, 0, 0],
+        ],
+      }, routerUtcOffset: const Duration(hours: 8)),
+    )!;
+    expect(plot.timeLabel(0, 4), '16:31');
+    expect(plot.timeLabel(2, 4), '04:30');
+    expect(plot.timeLabel(4, 4), '16:30');
+  });
+
+  test('Short history expands to the available window and uses both rates', () {
+    final plot = TrafficPlot.fromSeries(
+      TrafficSeries.fromJson({
+        'range': '24h',
+        'interval': 60,
+        'points': [
+          [1800000000, 60, 0],
+          [1800000060, 0, 60 * 125000 * 1300],
+        ],
+      }),
+    )!;
+    expect(plot.ticks.first, '2000');
+    expect(plot.upload.single.first, 0.0);
+    expect(plot.upload.single[6], 1.0);
+    expect(plot.upload.single.last, closeTo(0.35, 1e-9));
+    expect(TrafficPlot.fromSeries(null), isNull);
   });
 
   test('Hour labels can repeat for archived and in-progress increments', () {

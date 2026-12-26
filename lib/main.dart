@@ -11,6 +11,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import 'models/router_models.dart';
+import 'models/traffic_plot.dart';
 import 'models/device_identity.dart';
 import 'models/device_record.dart';
 import 'services/router_api.dart';
@@ -20,6 +21,7 @@ import 'widgets/traffic_icon.dart';
 import 'widgets/scroll_edge_glass.dart';
 
 part 'widgets/shared.dart';
+part 'widgets/traffic_chart.dart';
 part 'widgets/glass.dart';
 part 'widgets/compact_navigation.dart';
 part 'widgets/platform_navigation.dart';

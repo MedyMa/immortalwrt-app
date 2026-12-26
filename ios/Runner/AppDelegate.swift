@@ -21,6 +21,132 @@ import UIKit
     registrar.register(SystemSettingsFactory(messenger: registrar.messenger()),
                        withId: "com.medyma.immortalwrt/settings-button")
     registrar.register(SystemGlassFactory(), withId: "com.medyma.immortalwrt/glass-surface")
+    registrar.register(TrafficLinesFactory(messenger: registrar.messenger()),
+                       withId: "com.medyma.immortalwrt/traffic-lines")
+  }
+}
+
+private final class TrafficLinesFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier viewId: Int64,
+              arguments args: Any?) -> FlutterPlatformView {
+    TrafficLinesView(frame: frame, id: viewId, messenger: messenger, args: args)
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+}
+
+// Only the normalized curves cross the platform channel. The axis, units,
+// router timestamps and legend use the same layout on both platforms.
+private final class TrafficLinesView: NSObject, FlutterPlatformView {
+  private let plot: TrafficCanvas
+  private let channel: FlutterMethodChannel
+
+  init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
+    plot = TrafficCanvas(frame: frame)
+    channel = FlutterMethodChannel(name: "com.medyma.immortalwrt/traffic-lines/\(id)",
+                                   binaryMessenger: messenger)
+    super.init()
+    plot.isOpaque = false
+    plot.backgroundColor = .clear
+    plot.contentMode = .redraw
+    plot.isUserInteractionEnabled = false
+    plot.isAccessibilityElement = false
+    _ = plot.update(args)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "setSeries" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard self?.plot.update(call.arguments) == true else {
+        result(FlutterError(code: "traffic_data", message: "Invalid chart data", details: nil))
+        return
+      }
+      result(nil)
+    }
+  }
+
+  func view() -> UIView { plot }
+
+  deinit { channel.setMethodCallHandler(nil) }
+}
+
+private final class TrafficCanvas: UIView {
+  private var lines: [(UIColor, [[Double]])] = []
+  private var lineWidth: CGFloat = 0.65
+
+  private func color(_ number: NSNumber) -> UIColor {
+    let value = number.uint32Value
+    return UIColor(red: CGFloat((value >> 16) & 255) / 255,
+                   green: CGFloat((value >> 8) & 255) / 255,
+                   blue: CGFloat(value & 255) / 255, alpha: CGFloat(value >> 24) / 255)
+  }
+
+  private func curves(_ raw: Any?) -> [[Double]]? {
+    guard let buffers = raw as? [FlutterStandardTypedData] else { return nil }
+    var runs: [[Double]] = []
+    for buffer in buffers {
+      let data = buffer.data
+      let count = Int(buffer.elementCount)
+      guard Int(buffer.elementSize) == MemoryLayout<Double>.stride,
+            count >= 2, (count - 2) % 6 == 0 else { return nil }
+      // The message buffer need not be aligned for direct Double access.
+      var points = [Double](repeating: 0, count: count)
+      _ = points.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+      runs.append(points)
+    }
+    return runs
+  }
+
+  func update(_ args: Any?) -> Bool {
+    guard let data = args as? [String: Any],
+          let down = curves(data["down"]),
+          let up = curves(data["up"]),
+          let blue = data["blue"] as? NSNumber,
+          let violet = data["violet"] as? NSNumber,
+          let width = data["width"] as? NSNumber, width.doubleValue > 0 else { return false }
+    lines = [(color(blue), down), (color(violet), up)]
+    lineWidth = CGFloat(width.doubleValue)
+    setNeedsDisplay()
+    return true
+  }
+
+  override func draw(_ rect: CGRect) {
+    guard !bounds.isEmpty, let context = UIGraphicsGetCurrentContext() else { return }
+    context.clear(rect)
+    // Inset the stroke so UIKit does not clip the zero baseline in half.
+    let area = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+    for (tint, runs) in lines {
+      let path = UIBezierPath()
+      path.lineWidth = lineWidth
+      path.lineCapStyle = .round
+      path.lineJoinStyle = .round
+      tint.set()
+      for run in runs {
+        func point(_ i: Int) -> CGPoint {
+          CGPoint(x: area.minX + CGFloat(run[i]) * area.width,
+                  y: area.minY + CGFloat(run[i + 1]) * area.height)
+        }
+        let first = point(0)
+        if run.count == 2 {
+          context.fillEllipse(in: CGRect(x: first.x - 1.1, y: first.y - 1.1, width: 2.2, height: 2.2))
+          continue
+        }
+        path.move(to: first)
+        for i in stride(from: 2, to: run.count, by: 6) {
+          path.addCurve(to: point(i + 4), controlPoint1: point(i), controlPoint2: point(i + 2))
+        }
+      }
+      path.stroke()
+    }
   }
 }
 

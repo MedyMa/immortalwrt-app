@@ -391,7 +391,9 @@ class TrafficSeries {
     required this.interval,
     required this.points,
     this.samplePeak,
+    this.routerUtcOffset,
   });
+  final Duration? routerUtcOffset;
   // One-second bytes/s, unlike the integrated bytes in the first three fields.
   final int? samplePeak;
   final int interval;
@@ -406,7 +408,11 @@ class TrafficSeries {
     ),
   );
 
-  factory TrafficSeries.fromJson(Object? value, {DateTime? now}) {
+  factory TrafficSeries.fromJson(
+    Object? value, {
+    DateTime? now,
+    Duration? routerUtcOffset,
+  }) {
     final json = _map(value);
     // getSeries returns the last 1440 minute buckets even across downtime.
     final end = now != null && json['range'] == '24h'
@@ -449,6 +455,7 @@ class TrafficSeries {
       interval: safeInterval,
       points: points,
       samplePeak: peak,
+      routerUtcOffset: routerUtcOffset,
     );
   }
 }

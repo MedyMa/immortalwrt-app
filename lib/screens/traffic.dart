@@ -44,8 +44,6 @@ class _TrafficState extends State<_Traffic> {
   Widget build(BuildContext context) {
     final summary = widget.snapshot.trafficWindow;
     final series = widget.snapshot.series;
-    final points = series?.points ?? const <TrafficPoint>[];
-    final double? peak = points.isEmpty ? null : series?.peakBytesPerSecond;
     final apps = summary?.apps ?? const <TrafficApp>[];
     final down = summary?.headlineDown;
     final up = summary?.headlineUp;
@@ -130,27 +128,10 @@ class _TrafficState extends State<_Traffic> {
                 trail: '最近 24 小时',
                 padding: EdgeInsets.zero,
               ),
+              const SizedBox(height: 10),
               _TrafficChart(series: series),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  const _Legend(),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      '峰值 ${peak == null ? '—' : formatRate(peak)}',
-                      textAlign: TextAlign.end,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: _mutedOf(context),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+              const SizedBox(height: 10),
+              const _Legend(),
             ],
           ),
         ),
@@ -237,79 +218,4 @@ class _AppTile extends StatelessWidget {
       ],
     ),
   );
-}
-
-class _SeriesPainter extends CustomPainter {
-  const _SeriesPainter(this.points);
-  final List<TrafficPoint> points;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (points.length < 2) return;
-    final grid = Paint()
-      ..color = const Color(0xFF94A3B8).withValues(alpha: 0.22)
-      ..strokeWidth = 1;
-    for (var i = 1; i < 4; i++) {
-      final y = size.height * i / 4;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
-    }
-    final maxValue = points.fold<double>(
-      1,
-      (max, point) => math.max(
-        max,
-        math.max(point.downBytesPerSecond, point.upBytesPerSecond),
-      ),
-    );
-
-    Path trace(double Function(TrafficPoint) value) {
-      final path = Path();
-      for (var i = 0; i < points.length; i++) {
-        final x = size.width * i / (points.length - 1);
-        final y = size.height - value(points[i]) / maxValue * (size.height - 8);
-        if (i == 0) {
-          path.moveTo(x, y);
-        } else {
-          path.lineTo(x, y);
-        }
-      }
-      return path;
-    }
-
-    void stroke(Path path, Color color, {bool fill = false}) {
-      if (fill) {
-        final area = Path.from(path)
-          ..lineTo(size.width, size.height)
-          ..lineTo(0, size.height)
-          ..close();
-        canvas.drawPath(
-          area,
-          Paint()
-            ..shader = LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                color.withValues(alpha: 0.22),
-                color.withValues(alpha: 0),
-              ],
-            ).createShader(Offset.zero & size),
-        );
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = color
-          ..strokeWidth = 2.4
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-    }
-
-    stroke(trace((point) => point.downBytesPerSecond), _blue, fill: true);
-    stroke(trace((point) => point.upBytesPerSecond), _violet);
-  }
-
-  @override
-  bool shouldRepaint(covariant _SeriesPainter oldDelegate) =>
-      oldDelegate.points != points;
 }
