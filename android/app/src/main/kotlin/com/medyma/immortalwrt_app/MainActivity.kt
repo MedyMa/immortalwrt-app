@@ -1,6 +1,8 @@
 package com.medyma.immortalwrt_app
 
 import android.os.Build
+import android.net.ConnectivityManager
+import android.net.Network
 import android.content.res.Configuration
 import android.view.accessibility.AccessibilityManager
 import io.flutter.embedding.android.FlutterActivity
@@ -8,6 +10,42 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var refreshChannel: MethodChannel? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onStart() {
+        super.onStart()
+        RouterRefreshService.foreground()
+        val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var first = manager.activeNetwork != null
+            override fun onAvailable(network: Network) {
+                if (!first) runOnUiThread {
+                    if (networkCallback === this) refreshChannel?.invokeMethod("network", null)
+                }
+                first = false
+            }
+            override fun onLost(network: Network) {
+                first = false
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: RuntimeException) {
+            // Foreground polling can recover even if monitoring is unavailable.
+        }
+    }
+
+    override fun onStop() {
+        RouterRefreshService.visible = false
+        networkCallback?.let {
+            val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            manager.unregisterNetworkCallback(it)
+        }
+        networkCallback = null
+        super.onStop()
+    }
     private var appearanceChannel: MethodChannel? = null
     private var navigationAccessibilityChannel: MethodChannel? = null
     private var accessibilityManager: AccessibilityManager? = null
@@ -34,6 +72,19 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        refreshChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
+            RouterRefreshService.CHANNEL)
+        RouterRefreshService.interactive = refreshChannel
+        refreshChannel?.setMethodCallHandler { call, result ->
+            if (call.method == "schedule" || call.method == "cancel") {
+                try {
+                    RouterRefreshService.schedule(applicationContext, call.method == "schedule")
+                    result.success(null)
+                } catch (_: RuntimeException) {
+                    result.error("scheduler", "Background scheduling unavailable", null)
+                }
+            } else result.notImplemented()
+        }
         accessibilityManager = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
         navigationAccessibilityChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             "com.medyma.immortalwrt/navigation-accessibility")
@@ -57,6 +108,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        if (RouterRefreshService.interactive === refreshChannel) {
+            RouterRefreshService.interactive = null
+        }
+        refreshChannel?.setMethodCallHandler(null)
+        refreshChannel = null
         accessibilityManager?.removeTouchExplorationStateChangeListener(touchExplorationListener)
         navigationAccessibilityChannel?.setMethodCallHandler(null)
         navigationAccessibilityChannel = null

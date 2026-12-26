@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -12,6 +11,15 @@ class RouterApiException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+class RouterNetworkException extends RouterApiException {
+  const RouterNetworkException(super.message);
+}
+
+class RouterLoginException extends RouterApiException {
+  const RouterLoginException() : super('登录失败，请检查用户名和密码');
+  RouterLoginException.http(int status) : super('路由器返回 HTTP $status');
 }
 
 class RouterPermissionException extends RouterApiException {
@@ -36,7 +44,7 @@ class RouterAccessDeniedException extends RouterApiException {
   const RouterAccessDeniedException() : super('账号无此页面的读取权限，请检查 ubus ACL');
 }
 
-enum RouterSection { all, overview, devices, wifi, traffic, live }
+enum RouterSection { all, overview, devices, wifi, traffic, live, background }
 
 class _ReadSpec {
   const _ReadSpec(this.key, this.object, this.method, [this.args = const {}]);
@@ -55,13 +63,39 @@ class _ReadResult {
 
 class RouterApi {
   RouterApi(this.baseUrl, {http.Client? client, DateTime Function()? clock})
-    : _client = client ?? http.Client(),
+    : _client = client,
+      _ownsClient = client == null,
       _clock = clock ?? DateTime.now {
     validateUrl(baseUrl.toString());
   }
 
   final Uri baseUrl;
-  final http.Client _client;
+  http.Client? _client;
+  final bool _ownsClient;
+  final _pending = <Completer<void>>{};
+  bool _closed = false;
+  int _generation = 0;
+  int get generation => _generation;
+
+  void _guard(int generation) {
+    if (_closed || generation != _generation) {
+      throw const RouterApiException('请求已取消');
+    }
+  }
+
+  // Drop stale routes and sockets without throwing away a valid ubus session.
+  void cancelPending({bool resetNetwork = false}) {
+    _generation++;
+    for (final request in _pending) {
+      if (!request.isCompleted) request.complete();
+    }
+    _pending.clear();
+    if (_ownsClient && resetNetwork) {
+      _client?.close();
+      _client = null;
+    }
+  }
+
   final DateTime Function() _clock;
   String? _session;
   DateTime? _lastSessionActivity;
@@ -96,85 +130,119 @@ class RouterApi {
   }) async {
     final token = login ? '00000000000000000000000000000000' : _session;
     if (token == null) throw const RouterApiException('尚未登录路由器');
-    http.Response response;
+    final generation = _generation;
+    _guard(generation);
+    final abort = Completer<void>();
+    _pending.add(abort);
+    Object? payload;
     try {
-      response = await _client
-          .post(
-            _endpoint,
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
+      final request =
+          http.AbortableRequest('POST', _endpoint, abortTrigger: abort.future)
+            ..followRedirects = false
+            ..headers['Content-Type'] = 'application/json'
+            ..body = jsonEncode({
               'jsonrpc': '2.0',
               'id': _nextId++,
               'method': 'call',
               'params': [token, object, method, args],
-            }),
-          )
+            });
+      payload = await (_client ??= http.Client())
+          .send(request)
+          .then<Object?>((response) async {
+            final status = response.statusCode;
+            if (status != 200) {
+              await response.stream.listen(null).cancel();
+              if (status == 401 || status == 403) {
+                throw login
+                    ? RouterLoginException.http(status)
+                    : RouterPermissionException('$object.$method');
+              }
+              if (status >= 500 || status == 408) {
+                throw RouterNetworkException('路由器返回 HTTP $status');
+              }
+              throw RouterApiException('路由器返回 HTTP $status');
+            }
+            // Also stream the legacy unchunked archive and large client tables.
+            // Bound actual bytes, even when Content-Length is absent.
+            var received = 0;
+            return response.stream
+                .map((chunk) {
+                  _guard(generation);
+                  received += chunk.length;
+                  if (received > 64 * 1024 * 1024) {
+                    throw const RouterApiException('路由器响应超过读取上限');
+                  }
+                  return chunk;
+                })
+                .transform(utf8.decoder.fuse(json.decoder))
+                .single;
+          })
           .timeout(const Duration(seconds: 8));
+    } on FormatException {
+      throw const RouterApiException('路由器返回了无效 JSON');
     } on TimeoutException {
-      throw const RouterApiException('连接超时，请检查路由器或远程入口');
+      if (!abort.isCompleted) abort.complete();
+      throw const RouterNetworkException('连接超时，请检查路由器或远程入口');
     } on HandshakeException {
       throw const RouterApiException('TLS 证书验证失败，请检查远程地址和证书');
     } on SocketException catch (error) {
       final dns =
           error.message.contains('host lookup') ||
           error.message.toLowerCase().contains('dns');
-      throw RouterApiException(dns ? 'DNS 解析失败，请检查域名和网络' : '无法连接路由器，请检查地址和网络');
+      throw RouterNetworkException(
+        dns ? 'DNS 解析失败，请检查域名和网络' : '无法连接路由器，请检查地址和网络',
+      );
     } on http.ClientException {
-      throw const RouterApiException('网络请求失败，请检查远程入口');
+      throw const RouterNetworkException('网络请求失败，请检查远程入口');
+    } finally {
+      _pending.remove(abort);
     }
-    if (response.statusCode != 200) {
-      throw RouterApiException('路由器返回 HTTP ${response.statusCode}');
-    }
-    try {
-      final payload = jsonDecode(response.body);
-      if (payload is! Map || payload['result'] is! List) {
-        final detail = payload is Map && payload['error'] is Map
-            ? '${(payload['error'] as Map)['message'] ?? ''}'
-            : '';
-        if (detail.toLowerCase() == 'access denied') {
-          if (login) throw const RouterApiException('登录失败，请检查用户名和密码');
-          throw RouterPermissionException('$object.$method');
-        }
-        if (!login &&
-            (detail.toLowerCase().contains('not found') ||
-                detail.toLowerCase().contains('no such'))) {
-          throw RouterMethodUnavailableException(object, method);
-        }
-        throw RouterApiException(
-          detail.isEmpty
-              ? '$object.$method 响应格式不正确'
-              : '$object.$method：$detail',
-        );
+    _guard(generation);
+    if (payload is! Map || payload['result'] is! List) {
+      final detail = payload is Map && payload['error'] is Map
+          ? '${(payload['error'] as Map)['message'] ?? ''}'
+          : '';
+      if (detail.toLowerCase() == 'access denied') {
+        if (login) throw const RouterLoginException();
+        throw RouterPermissionException('$object.$method');
       }
-      final result = payload['result'] as List;
-      if (result.isEmpty || result[0] != 0) {
-        if (result.isNotEmpty && result[0] == 6) {
-          if (login) throw const RouterApiException('登录失败，请检查用户名和密码');
-          throw RouterPermissionException('$object.$method');
-        }
-        if (!login && result.isNotEmpty && (result[0] == 3 || result[0] == 4)) {
-          throw RouterMethodUnavailableException(object, method);
-        }
-        throw RouterApiException(
-          'ubus 拒绝 $object.$method（代码 ${result.isEmpty ? '?' : result[0]}）',
-        );
+      if (!login &&
+          (detail.toLowerCase().contains('not found') ||
+              detail.toLowerCase().contains('no such'))) {
+        throw RouterMethodUnavailableException(object, method);
       }
-      if (!login) _lastSessionActivity = _clock();
-      if (result.length < 2 || result[1] is! Map) return {};
-      return (result[1] as Map).map((key, value) => MapEntry('$key', value));
-    } on FormatException {
-      throw const RouterApiException('路由器返回了无效 JSON');
+      throw RouterApiException(
+        detail.isEmpty ? '$object.$method 响应格式不正确' : '$object.$method：$detail',
+      );
     }
+    final result = payload['result'] as List;
+    if (result.isEmpty || result[0] != 0) {
+      if (result.isNotEmpty && result[0] == 6) {
+        if (login) throw const RouterLoginException();
+        throw RouterPermissionException('$object.$method');
+      }
+      if (!login && result.isNotEmpty && (result[0] == 3 || result[0] == 4)) {
+        throw RouterMethodUnavailableException(object, method);
+      }
+      throw RouterApiException(
+        'ubus 拒绝 $object.$method（代码 ${result.isEmpty ? '?' : result[0]}）',
+      );
+    }
+    if (!login) _lastSessionActivity = _clock();
+    if (result.length < 2 || result[1] is! Map) return {};
+    return result[1] as Map<String, dynamic>;
   }
 
   Future<void> login(String username, String password) async {
+    final generation = _generation;
     final result = await _call('session', 'login', {
       'username': username,
       'password': password,
     }, login: true);
+    _guard(generation);
     final session = result['ubus_rpc_session'];
     if (session is! String || session.isEmpty) {
-      throw const RouterApiException('登录失败，请检查用户名和密码');
+      throw const RouterLoginException();
     }
     _session = session;
     final timeout = result['timeout'];
@@ -204,8 +272,19 @@ class RouterApi {
     var cursor = '';
     var offset = 0;
     int? total;
-    final bytes = BytesBuilder(copy: false);
+    final generation = _generation;
+    // Let the fused UTF-8/JSON decoder carry partial characters across RPCs.
+    // Never keep the entire encoded history alongside a second UTF-16 copy.
+    Object? decoded;
+    final decoder = utf8.decoder
+        .fuse(json.decoder)
+        .startChunkedConversion(
+          ChunkedConversionSink<Object?>.withCallback((items) {
+            if (items.length == 1) decoded = items.single;
+          }),
+        );
     while (true) {
+      _guard(generation);
       Map<String, dynamic> part;
       try {
         part = await _call('luci.traffic', 'getHourlyChunk', {
@@ -214,6 +293,7 @@ class RouterApi {
           'offset': offset,
         });
       } on RouterApiException catch (error) {
+        _guard(generation);
         if (offset == 0 &&
             (error is RouterMethodUnavailableException ||
                 error is RouterPermissionException)) {
@@ -227,6 +307,7 @@ class RouterApi {
         }
         rethrow;
       }
+      _guard(generation);
       if (part['error'] is String) {
         throw RouterApiException('历史分块读取失败：${part['error']}');
       }
@@ -257,16 +338,17 @@ class RouterApi {
             (part['done'] == false && chunk.length != 32768)) {
           throw const RouterApiException('历史分块数据不完整');
         }
-        bytes.add(chunk);
+        decoder.add(chunk);
         cursor = nextCursor;
         total = length;
         offset = end;
         if (part['done'] == true) {
-          final result = jsonDecode(utf8.decode(bytes.takeBytes()));
-          if (result is! Map || result['hours'] is! List) {
+          decoder.close();
+          final result = decoded;
+          if (result is! Map<String, dynamic> || result['hours'] is! List) {
             throw const RouterApiException('历史分块快照无效');
           }
-          return result.map((key, value) => MapEntry('$key', value));
+          return result;
         }
       } on FormatException {
         throw const RouterApiException('历史分块编码无效');
@@ -278,6 +360,8 @@ class RouterApi {
     RouterSection section = RouterSection.all,
     RouterSnapshot? previous,
   }) async {
+    final generation = _generation;
+    _guard(generation);
     final lastActivity = _lastSessionActivity;
     final idleTimeout = _sessionIdleTimeout;
     if (lastActivity != null &&
@@ -334,6 +418,7 @@ class RouterApi {
       RouterSection.wifi => [wifi, if (readHistory) wifiHistory],
       RouterSection.traffic => [window, series],
       RouterSection.live => [live],
+      RouterSection.background => [system, summary, wifi],
       RouterSection.all => [
         summary,
         live,
@@ -375,6 +460,7 @@ class RouterApi {
     }
 
     final results = await Future.wait(specs.map(safe));
+    _guard(generation);
     final byKey = {for (final item in results) item.key: item};
     final successes = results.where((item) => item.data != null).length;
     if (successes == 0) {
@@ -419,6 +505,10 @@ class RouterApi {
             _ => null,
           };
     final summaryData = data('summary');
+    if (section == RouterSection.background) {
+      summaryData?.remove('clients');
+      summaryData?.remove('apps');
+    }
     final liveData = data('live');
     final seriesData = data('series');
     final windowData = data('window');
@@ -427,8 +517,14 @@ class RouterApi {
     final serverEpoch = int.tryParse('${metricsData?['sampled_at']}');
     _updateRouterOffset(systemData?['localtime'], serverEpoch);
     final historyTime = _clock();
+    // A new traffic visit always reads a fresh window. Release the bulky app
+    // list and curves once the next non-traffic page has actually loaded.
+    final keepTraffic =
+        section == RouterSection.traffic || section == RouterSection.live;
     final history = windowData == null
-        ? previous?.trafficWindow
+        ? keepTraffic
+              ? previous?.trafficWindow
+              : null
         : TrafficSummary.fromHourly(
             windowData,
             now: historyTime,
@@ -443,6 +539,7 @@ class RouterApi {
     var cpuCounters = firstCpu;
     if (firstCpu != null && previous?.cpuCounters == null) {
       await Future<void>.delayed(const Duration(milliseconds: 350));
+      _guard(generation);
       try {
         final second = await _call(
           'router.status',
@@ -454,6 +551,7 @@ class RouterApi {
         cpuCounters = firstCpu;
       }
     }
+    _guard(generation);
     final devicesData = data('devices');
     return RouterSnapshot(
       fetchedAt: DateTime.now(),
@@ -464,7 +562,9 @@ class RouterApi {
       windowError: error('window'),
       live: liveData == null ? previous?.live : LiveRate.fromJson(liveData),
       series: seriesData == null
-          ? previous?.series
+          ? keepTraffic
+                ? previous?.series
+                : null
           : TrafficSeries.fromJson(
               seriesData,
               now: historyTime,
@@ -561,5 +661,11 @@ class RouterApi {
     );
   }
 
-  void close() => _client.close();
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    cancelPending();
+    _client?.close();
+    _client = null;
+  }
 }

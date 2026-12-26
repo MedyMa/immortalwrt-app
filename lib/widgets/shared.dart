@@ -192,6 +192,21 @@ class _ConnectionSheetState extends State<_ConnectionSheet> {
 // ---------------------------------------------------------------------------
 
 /// Rounded white surface used by every card on every screen.
+BoxDecoration _cardDecoration(BuildContext context) => BoxDecoration(
+  color: _cardOf(context),
+  borderRadius: BorderRadius.circular(20),
+  border: Border.all(color: _borderOf(context)),
+  boxShadow: _isDark(context)
+      ? null
+      : const [
+          BoxShadow(
+            color: Color(0x0D0F172A),
+            blurRadius: 18,
+            offset: Offset(0, 6),
+          ),
+        ],
+);
+
 class _Card extends StatelessWidget {
   const _Card({this.padding = const EdgeInsets.all(18), required this.child});
 
@@ -202,20 +217,7 @@ class _Card extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     width: double.infinity,
     padding: padding,
-    decoration: BoxDecoration(
-      color: _cardOf(context),
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: _borderOf(context)),
-      boxShadow: _isDark(context)
-          ? null
-          : const [
-              BoxShadow(
-                color: Color(0x0D0F172A),
-                blurRadius: 18,
-                offset: Offset(0, 6),
-              ),
-            ],
-    ),
+    decoration: _cardDecoration(context),
     child: child,
   );
 }

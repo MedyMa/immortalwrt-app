@@ -15,6 +15,7 @@ import 'models/traffic_plot.dart';
 import 'models/device_identity.dart';
 import 'models/device_record.dart';
 import 'services/router_api.dart';
+import 'services/router_background.dart';
 import 'services/router_session.dart';
 import 'services/traffic_icons.dart';
 import 'widgets/traffic_icon.dart';
@@ -33,6 +34,15 @@ part 'screens/wifi.dart';
 part 'screens/traffic.dart';
 
 void main() => runApp(const ImmortalWrtApp());
+
+// Native schedulers use this only if the interactive engine is gone.
+@pragma('vm:entry-point')
+Future<void> refreshRouter() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final job = RouterBackground(const FlutterSecureStorage());
+  final result = await job.run();
+  await RouterBackground.channel.invokeMethod<void>('done', result);
+}
 
 // ---------------------------------------------------------------------------
 // Design tokens. Accents are shared by every screen; the neutral tones are
@@ -323,12 +333,19 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   RouterSnapshot? _snapshot;
   final _liveSnapshot = ValueNotifier<RouterSnapshot?>(null);
   Timer? _timer;
+  Timer? _networkChange;
   String? _error;
   bool _loading = false;
   bool _foreground = true;
   bool _checking = false;
   bool _requiresLogin = false;
-  bool _refreshing = false;
+  int? _activeRefresh;
+  int _failures = 0;
+  RouterApi? _connecting;
+  RouterBackground? _background;
+  RouterSnapshot? _brief;
+  Future<void> _storageChanges = Future.value();
+  bool _disconnecting = false;
   DateTime? _lastFullRefresh;
   int _requestVersion = 0;
   int _tab = 0;
@@ -339,7 +356,40 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _restore();
+    final state = WidgetsBinding.instance.lifecycleState;
+    _foreground =
+        state != AppLifecycleState.paused &&
+        state != AppLifecycleState.hidden &&
+        (state != AppLifecycleState.detached ||
+            widget.apiFactory != null ||
+            !(Platform.isIOS || Platform.isAndroid));
+    if (widget.apiFactory == null && (Platform.isIOS || Platform.isAndroid)) {
+      final background = RouterBackground(_storage);
+      _background = background;
+      RouterBackground.channel.setMethodCallHandler((call) async {
+        if (call.method == 'network') {
+          _networkChanged();
+          return null;
+        }
+        if (call.method == 'stop') {
+          background.cancel();
+          return null;
+        }
+        if (call.method != 'refresh') throw MissingPluginException();
+        if (_foreground || _requiresLogin || _disconnecting) return 'skip';
+        final generation = background.generation;
+        await _storageChanges;
+        if (!mounted ||
+            _foreground ||
+            _requiresLogin ||
+            _disconnecting ||
+            generation != background.generation) {
+          return 'skip';
+        }
+        return background.run();
+      });
+    }
+    if (_foreground) _restore();
   }
 
   RouterSection get _section => switch (_tab) {
@@ -349,37 +399,109 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     _ => RouterSection.overview,
   };
 
+  bool _current(int version) =>
+      mounted && _foreground && !_disconnecting && version == _requestVersion;
+
+  void _invalidate({bool resetNetwork = false}) {
+    _requestVersion++;
+    _timer?.cancel();
+    _networkChange?.cancel();
+    _activeRefresh = null;
+    _connecting?.close();
+    _connecting = null;
+    _api?.cancelPending(resetNetwork: resetNetwork);
+  }
+
+  void _networkChanged() {
+    if (!mounted ||
+        !_foreground ||
+        _disconnecting ||
+        _requiresLogin ||
+        _loading ||
+        (_api == null && _failures == 0)) {
+      return;
+    }
+    _networkChange?.cancel();
+    _networkChange = Timer(const Duration(milliseconds: 500), () {
+      if (!mounted ||
+          !_foreground ||
+          _disconnecting ||
+          _requiresLogin ||
+          _loading) {
+        return;
+      }
+      _invalidate(resetNetwork: true);
+      _failures = 0;
+      if (_api == null) {
+        _restore();
+      } else {
+        _refresh();
+      }
+    });
+  }
+
+  // Serialize credential changes with revocation. A rapid resume must never
+  // read a new URL paired with the previous connection's password.
+  Future<void> _serialize(Future<void> Function() change) {
+    final result = _storageChanges.then((_) => change());
+    _storageChanges = result.catchError((Object _) {});
+    return result;
+  }
+
+  Duration _backoff() {
+    final seconds = 1 << _failures;
+    if (_failures < 5) _failures++;
+    return Duration(seconds: seconds);
+  }
+
   void _startPolling() {
     _timer?.cancel();
-    if (_foreground && _api != null && !_requiresLogin) {
-      _timer = Timer.periodic(Duration(seconds: _tab == 0 ? 1 : 15), (_) {
-        final recent =
-            _tab == 0 &&
-            _lastFullRefresh != null &&
-            DateTime.now().difference(_lastFullRefresh!) <
-                const Duration(seconds: 15);
-        if (!recent || _snapshot?.liveUnavailable != true) {
-          _refresh(liveOnly: recent);
-        }
-      });
+    if (!_foreground || _api == null || _requiresLogin || _disconnecting) {
+      return;
     }
+    final live = _tab == 0 && _snapshot?.liveUnavailable != true;
+    _timer = Timer(Duration(seconds: live ? 1 : 15), () {
+      final last = _lastFullRefresh;
+      final elapsed = last == null ? null : DateTime.now().difference(last);
+      _refresh(
+        liveOnly:
+            live &&
+            elapsed != null &&
+            !elapsed.isNegative &&
+            elapsed < const Duration(seconds: 15),
+      );
+    });
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    TrafficIcon.clearCache();
+    _DeviceIndex.releaseCache();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive) return;
     final resumed = state == AppLifecycleState.resumed;
+    if (resumed == _foreground) return;
+    _foreground = resumed;
     if (!resumed) {
-      _foreground = false;
-      _requestVersion++;
-      _timer?.cancel();
+      _invalidate(resetNetwork: true);
+      TrafficIcon.suspendLoads();
+      _loading = false;
       return;
     }
-    _foreground = true;
+    _background?.cancel();
     _navigationVisible.value = true;
-    _startPolling();
-    if (_api != null && !_requiresLogin) {
+    _failures = 0;
+    if (_requiresLogin || _disconnecting) return;
+    if (_api == null) {
+      setState(() => _loading = false);
+      _restore();
+    } else {
       setState(() => _checking = true);
       _refresh();
+      _readBrief(_requestVersion);
     }
   }
 
@@ -390,27 +512,44 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       _tab = tab;
       _checking = _api != null;
     });
-    if (_loading) return;
-    _requestVersion++;
-    _startPolling();
+    if (_loading || _api == null || _requiresLogin) return;
+    if (tab != 3) TrafficIcon.suspendLoads();
+    _invalidate();
+    _failures = 0;
     _refresh();
   }
 
+  Future<void> _readBrief(int version) async {
+    final background = _background;
+    if (background == null || _tab != 0) return;
+    final brief = await background.read();
+    if (brief == null ||
+        !_current(version) ||
+        !_checking ||
+        (_snapshot != null && !brief.fetchedAt.isAfter(_snapshot!.fetchedAt))) {
+      return;
+    }
+    setState(() => _brief = brief);
+  }
+
   Future<void> _restore() async {
+    final version = ++_requestVersion;
     try {
+      await _storageChanges;
+      if (!_current(version)) return;
       final values = await Future.wait([
         _storage.read(key: 'router_url'),
         _storage.read(key: 'router_username'),
         _storage.read(key: 'router_password'),
       ]);
-      if (!mounted) return;
+      if (!_current(version)) return;
       _url = values[0] ?? _url;
       _username = values[1] ?? _username;
-      if (values[2] != null) {
+      if (values[0] != null && values[1] != null && values[2] != null) {
         await _connect(_url, _username, values[2]!, save: false);
       }
     } catch (_) {
-      if (mounted) setState(() => _error = '无法读取保存的连接设置');
+      if (_current(version)) setState(() => _error = '无法读取保存的连接设置');
     }
   }
 
@@ -420,132 +559,204 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     String password, {
     bool save = true,
   }) async {
-    final version = ++_requestVersion;
-    if (mounted) {
-      setState(() {
-        _loading = true;
-        _error = null;
-      });
-    }
+    _invalidate();
+    final version = _requestVersion;
+    if (!_current(version)) return;
+    if (save) TrafficIcon.suspendLoads();
+    setState(() {
+      _loading = true;
+      _checking = !save;
+      _error = null;
+      if (save) _brief = null;
+    });
+    if (!save) _readBrief(version);
     RouterApi? next;
     try {
       final uri = RouterApi.validateUrl(url);
       next = widget.apiFactory?.call(uri) ?? RouterApi(uri);
+      _connecting = next;
       await next.login(username, password);
+      if (!_current(version)) return;
       final firstSection = _section;
       final first = await next.fetch(section: firstSection);
-      if (!mounted || version != _requestVersion) {
-        next.close();
-        return;
-      }
+      if (!_current(version)) return;
       if (save) {
-        await _storage.write(key: 'router_url', value: url);
-        await _storage.write(key: 'router_username', value: username);
-        await _storage.write(key: 'router_password', value: password);
+        final storage = _storage;
+        final background = _background;
+        // A successful switch invalidates the previous in-memory account
+        // even if the OS suspends us midway through the secure writes.
+        _api?.close();
+        _api = null;
+        _liveSnapshot.value = null;
+        setState(() => _snapshot = null);
+        await _serialize(() async {
+          await background?.disable();
+          await storage.delete(key: 'router_password');
+          await storage.write(key: 'router_url', value: url);
+          await storage.write(key: 'router_username', value: username);
+          await storage.write(key: 'router_password', value: password);
+        });
       }
-      if (!mounted || version != _requestVersion) {
-        next.close();
-        return;
-      }
-      _timer?.cancel();
+      if (!_current(version)) return;
       _api?.close();
       _api = next;
-      next = null;
+      _connecting = null;
       _url = url;
       _username = username;
       _requiresLogin = false;
+      _failures = 0;
       _lastFullRefresh = DateTime.now();
       _liveSnapshot.value = first;
       setState(() {
         _snapshot = first;
+        _brief = null;
         _loading = false;
         _checking = false;
         _error = null;
       });
-      _startPolling();
-      if (firstSection != _section) _refresh();
-    } catch (error) {
-      next?.close();
-      if (mounted) {
-        setState(() {
-          _loading = false;
-          _error = '$error';
-        });
+      final background = _background;
+      if (background != null) {
+        unawaited(
+          _serialize(() => background.enable(uri)).catchError((Object _) {}),
+        );
       }
+      if (firstSection != _section) {
+        _refresh();
+      } else {
+        _startPolling();
+      }
+    } catch (error) {
+      if (!_current(version)) return;
+      setState(() {
+        _loading = false;
+        _checking = false;
+        _error = '$error';
+      });
+      if (!save && error is RouterNetworkException) {
+        _timer = Timer(_backoff(), _restore);
+      } else if (!save && _authError(error)) {
+        _stopAuth();
+      } else if (_api != null) {
+        _startPolling();
+      }
+    } finally {
+      if (version == _requestVersion && identical(_connecting, next)) {
+        _connecting?.close();
+        _connecting = null;
+      }
+    }
+  }
+
+  bool _authError(Object error) =>
+      error is RouterLoginException ||
+      error is RouterPermissionException ||
+      error is RouterAccessDeniedException ||
+      error is RouterSessionExpiredException ||
+      '$error'.contains('重新输入账号密码');
+
+  void _stopAuth() {
+    _requiresLogin = true;
+    _timer?.cancel();
+    _networkChange?.cancel();
+    _brief = null;
+    final background = _background;
+    if (background != null) {
+      unawaited(_serialize(background.disable).catchError((Object _) {}));
     }
   }
 
   Future<void> _refresh({bool liveOnly = false}) async {
     final api = _api;
-    if (api == null || _loading || !_foreground || _requiresLogin) return;
-    if (_refreshing) return;
-    _refreshing = true;
-    final requestedTab = _tab;
+    if (api == null ||
+        _loading ||
+        !_foreground ||
+        _requiresLogin ||
+        _activeRefresh != null ||
+        _disconnecting) {
+      return;
+    }
+    _timer?.cancel();
     final version = ++_requestVersion;
+    _activeRefresh = version;
     final section = liveOnly ? RouterSection.live : _section;
     try {
       final session = RouterSession(api, () async {
-        final username = await _storage.read(key: 'router_username');
-        final password = await _storage.read(key: 'router_password');
-        if (username == null || password == null) return null;
-        return RouterCredentials(username, password);
+        if (!_current(version)) return null;
+        final values = await Future.wait([
+          _storage.read(key: 'router_url'),
+          _storage.read(key: 'router_username'),
+          _storage.read(key: 'router_password'),
+        ]);
+        if (!_current(version) ||
+            values[0] != _url ||
+            values[1] != _username ||
+            values[2] == null) {
+          return null;
+        }
+        return RouterCredentials(_username, values[2]!);
       });
       final data = await session.fetch(section, previous: _snapshot);
-      if (mounted &&
-          _foreground &&
-          version == _requestVersion &&
-          identical(api, _api)) {
-        final rebuildPage = !liveOnly || _error != null || _checking;
-        _snapshot = data;
+      if (!_current(version)) return;
+      _failures = 0;
+      final rebuildPage = !liveOnly || _error != null || _checking;
+      final previous = _liveSnapshot.value;
+      _snapshot = data;
+      if (rebuildPage ||
+          previous == null ||
+          !_OverviewConnection.sameDisplay(previous, data)) {
         _liveSnapshot.value = data;
-        if (rebuildPage) {
-          setState(() {
-            _error = null;
-            _checking = false;
-            if (!liveOnly) _lastFullRefresh = DateTime.now();
-          });
-        }
       }
+      if (rebuildPage) {
+        setState(() {
+          _brief = null;
+          _error = null;
+          _checking = false;
+          if (!liveOnly) _lastFullRefresh = DateTime.now();
+        });
+      }
+      _startPolling();
     } catch (error) {
-      if (mounted &&
-          _foreground &&
-          version == _requestVersion &&
-          identical(api, _api)) {
-        final auth =
-            error is RouterPermissionException ||
-            error is RouterAccessDeniedException ||
-            error is RouterSessionExpiredException ||
-            '$error'.contains('登录失败') ||
-            '$error'.contains('重新输入账号密码');
-        if (auth) {
-          _requiresLogin = true;
-          _timer?.cancel();
-        }
+      if (!_current(version)) return;
+      if (_authError(error)) {
+        _stopAuth();
+      } else {
+        api.cancelPending(resetNetwork: true);
+        _timer = Timer(
+          _backoff(),
+          () => _refresh(liveOnly: liveOnly && _failures == 1),
+        );
+      }
+      if (_error != '$error' || _checking) {
         setState(() {
           _error = '$error';
           _checking = false;
         });
       }
     } finally {
-      _refreshing = false;
-      if (mounted && _foreground && requestedTab != _tab) {
-        _refresh();
-      }
+      if (_activeRefresh == version) _activeRefresh = null;
     }
   }
 
   Future<void> _disconnect() async {
-    _requestVersion++;
-    _timer?.cancel();
+    _disconnecting = true;
+    _invalidate();
+    TrafficIcon.suspendLoads();
+    TrafficIcon.clearCache();
+    _background?.cancel();
     _api?.close();
     _api = null;
+    final background = _background;
+    final storage = _storage;
     String? storageError;
     try {
-      await Future.wait([
-        _storage.delete(key: 'router_url'),
-        _storage.delete(key: 'router_username'),
-        _storage.delete(key: 'router_password'),
-      ]);
+      await _serialize(
+        () => Future.wait<void>([
+          if (background != null) background.disable(),
+          storage.delete(key: 'router_url'),
+          storage.delete(key: 'router_username'),
+          storage.delete(key: 'router_password'),
+        ]).then((_) {}),
+      );
     } catch (_) {
       storageError = '连接已断开，但无法清除本机保存的凭据，请检查系统安全存储';
     }
@@ -553,10 +764,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
       _liveSnapshot.value = null;
       setState(() {
         _snapshot = null;
+        _brief = null;
         _error = storageError;
         _loading = false;
         _checking = false;
-        _requiresLogin = false;
+        _requiresLogin = storageError != null;
+        _disconnecting = false;
       });
     }
   }
@@ -564,9 +777,13 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_background != null) {
+      RouterBackground.channel.setMethodCallHandler(null);
+    }
+    _background?.cancel();
+    _invalidate();
     _navigationVisible.dispose();
     _liveSnapshot.dispose();
-    _timer?.cancel();
     _api?.close();
     super.dispose();
   }
@@ -591,7 +808,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
         child: _ConnectionSheet(
           url: _url,
           username: _username,
-          connected: _snapshot != null,
+          connected: _snapshot != null || _brief != null,
           onDisconnect: _disconnect,
         ),
       ),
@@ -602,7 +819,15 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     const names = ['总览', '设备', 'Wi-Fi', '流量'];
-    final snapshot = _snapshot;
+    final cached = _brief;
+    final brief =
+        _tab == 0 &&
+            cached != null &&
+            RouterBackground.isRecent(cached.fetchedAt, DateTime.now())
+        ? cached
+        : null;
+    final snapshot = _snapshot ?? brief;
+    final apps = _tab == 3 ? snapshot?.trafficWindow?.apps : null;
     final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     final wide =
         !isIos &&
@@ -696,6 +921,9 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                             onNotification: _onScroll,
                             child: _PlatformRefreshable(
                               onRefresh: _refresh,
+                              trailingSliver: apps == null || apps.isEmpty
+                                  ? null
+                                  : _AppList(apps: apps, endpoint: _url),
                               padding: EdgeInsets.fromLTRB(
                                 16,
                                 MediaQuery.viewPaddingOf(context).top + 4,
@@ -730,6 +958,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                 if (_tab == 0)
                                   _Overview(
                                     snapshot: snapshot,
+                                    brief: brief,
                                     liveSnapshot: _liveSnapshot,
                                     endpoint: _url,
                                     error: _error,
@@ -737,8 +966,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                   ),
                                 if (_tab == 1) _Devices(snapshot: snapshot),
                                 if (_tab == 2) _Wifi(snapshot: snapshot),
-                                if (_tab == 3)
-                                  _Traffic(snapshot: snapshot, endpoint: _url),
+                                if (_tab == 3) _Traffic(snapshot: snapshot),
                               ],
                             ),
                           ),

@@ -19,14 +19,22 @@ class RouterSession {
     RouterSection section, {
     RouterSnapshot? previous,
   }) async {
+    final generation = api.generation;
+    void checkCurrent() {
+      if (api.generation != generation) throw const RouterApiException('请求已取消');
+    }
+
     try {
       return await api.fetch(section: section, previous: previous);
     } on RouterSessionExpiredException {
+      checkCurrent();
       final credentials = await readCredentials();
+      checkCurrent();
       if (credentials == null) {
         throw const RouterApiException('会话已失效，请重新输入账号密码');
       }
       await api.login(credentials.username, credentials.password);
+      checkCurrent();
       try {
         return await api.fetch(section: section, previous: previous);
       } on RouterSessionExpiredException {

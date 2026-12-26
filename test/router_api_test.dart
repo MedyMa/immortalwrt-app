@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,8 +7,122 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:immortalwrt_app/models/router_models.dart';
 import 'package:immortalwrt_app/services/router_api.dart';
+import 'package:immortalwrt_app/services/router_background.dart';
+import 'package:immortalwrt_app/services/router_session.dart';
 
 void main() {
+  test(
+    'scheduled reads omit detail, keep only a scoped recent brief',
+    () async {
+      final methods = <String>[];
+      final api = RouterApi(
+        Uri.parse('https://router.example.com'),
+        client: MockClient((request) async {
+          final method =
+              (jsonDecode(request.body)['params'] as List)[2] as String;
+          methods.add(method);
+          final result = switch (method) {
+            'login' => {'ubus_rpc_session': 'test-token'},
+            'info' => {
+              'uptime': 123,
+              'memory': {'total': 100, 'available': 20},
+            },
+            'getSummary' => {
+              'iface': {'down': 121, 'up': 32},
+              'clients': [
+                {'ip': '192.168.2.5', 'bytes': 34},
+              ],
+              'apps': [
+                {'name': 'private-app', 'bytes': 12},
+              ],
+            },
+            'getWirelessStatus' => {
+              'radios': [
+                {'name': 'r1', 'ssid': 'private-wifi', 'up': true},
+              ],
+            },
+            _ => throw StateError('unexpected method'),
+          };
+          return http.Response(
+            jsonEncode({
+              'result': [0, result],
+            }),
+            200,
+          );
+        }),
+      );
+      await api.login('user', 'pw');
+      final data = await api.fetch(section: RouterSection.background);
+      api.close();
+      expect(
+        methods,
+        unorderedEquals(['login', 'info', 'getSummary', 'getWirelessStatus']),
+      );
+      expect(data.summary!.clients, isEmpty);
+      expect(data.summary!.apps, isEmpty);
+      final raw = RouterBackground.encodeBrief('a', data);
+      expect(raw, isNot(contains('private-')));
+      expect(raw, isNot(contains('192.168.2.5')));
+      expect(raw, isNot(contains('test-token')));
+      final now = data.fetchedAt;
+      final cached = RouterBackground.decodeBrief('a', raw, now)!;
+      expect(cached.memory!.usedPercent, 80);
+      expect(cached.radios.single.up, isTrue);
+      expect(cached.summary!.headlineDown, 121);
+      expect(cached.live, isNull);
+      expect(RouterBackground.decodeBrief('b', raw, now), isNull);
+      expect(
+        RouterBackground.decodeBrief(
+          'a',
+          raw,
+          now.add(const Duration(minutes: 46)),
+        ),
+        isNull,
+      );
+      expect(
+        RouterBackground.decodeBrief(
+          'a',
+          raw,
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'cancelling during credential lookup suppresses the old login',
+    () async {
+      final credentials = Completer<RouterCredentials>();
+      final requested = Completer<void>();
+      var calls = 0;
+      var now = DateTime.utc(2026);
+      final api = RouterApi(
+        Uri.parse('https://router.example.com'),
+        clock: () => now,
+        client: MockClient((request) async {
+          calls++;
+          return http.Response(
+            '{"result":[0,{"ubus_rpc_session":"s","timeout":1}]}',
+            200,
+          );
+        }),
+      );
+      await api.login('user', 'pw');
+      now = now.add(const Duration(seconds: 2));
+      final session = RouterSession(api, () {
+        requested.complete();
+        return credentials.future;
+      });
+      final pending = session.fetch(RouterSection.live);
+      await requested.future;
+      api.cancelPending(resetNetwork: true);
+      credentials.complete(const RouterCredentials('user', 'pw'));
+      await expectLater(pending, throwsA(isA<RouterApiException>()));
+      expect(calls, 1);
+      api.close();
+    },
+  );
   test(
     'startup snapshots are unavailable until counters are measured',
     () async {

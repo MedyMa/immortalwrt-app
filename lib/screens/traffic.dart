@@ -4,46 +4,14 @@ part of '../main.dart';
 // 流量
 // ---------------------------------------------------------------------------
 
-class _Traffic extends StatefulWidget {
-  const _Traffic({required this.snapshot, required this.endpoint});
-
+class _Traffic extends StatelessWidget {
+  const _Traffic({required this.snapshot});
   final RouterSnapshot snapshot;
-  final String endpoint;
-
-  @override
-  State<_Traffic> createState() => _TrafficState();
-}
-
-class _TrafficState extends State<_Traffic> {
-  late Future<TrafficIcons> _icons;
-  DateTime _iconsLoadedAt = DateTime.now();
-
-  @override
-  void initState() {
-    super.initState();
-    _loadIcons();
-  }
-
-  @override
-  void didUpdateWidget(covariant _Traffic oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.endpoint != widget.endpoint) {
-      _loadIcons();
-    } else if (DateTime.now().difference(_iconsLoadedAt).inSeconds >= 60) {
-      _iconsLoadedAt = DateTime.now();
-      _icons = _icons.then((catalog) => catalog.refreshWebsites());
-    }
-  }
-
-  void _loadIcons() {
-    _iconsLoadedAt = DateTime.now();
-    _icons = TrafficIcons.load(Uri.parse(widget.endpoint));
-  }
 
   @override
   Widget build(BuildContext context) {
-    final summary = widget.snapshot.trafficWindow;
-    final series = widget.snapshot.series;
+    final summary = snapshot.trafficWindow;
+    final series = snapshot.series;
     final apps = summary?.apps ?? const <TrafficApp>[];
     final down = summary?.headlineDown;
     final up = summary?.headlineUp;
@@ -135,45 +103,91 @@ class _TrafficState extends State<_Traffic> {
             ],
           ),
         ),
-        if (widget.snapshot.windowError != null) ...[
+        if (snapshot.windowError != null) ...[
           const SizedBox(height: 10),
           _Notice(
-            '流量统计暂不可用：${widget.snapshot.windowError}',
+            '流量统计暂不可用：${snapshot.windowError}',
             Icons.info_outline_rounded,
           ),
         ],
-        if (widget.snapshot.seriesError != null) ...[
+        if (snapshot.seriesError != null) ...[
           const SizedBox(height: 10),
           _Notice(
-            '流量曲线暂不可用：${widget.snapshot.seriesError}',
+            '流量曲线暂不可用：${snapshot.seriesError}',
             Icons.info_outline_rounded,
           ),
         ],
         const SizedBox(height: 20),
         _SectionHeader(title: '应用与站点', trail: attributedText),
         if (apps.isEmpty)
-          _Card(child: Text('暂无可识别的应用流量。', style: _bodyStyle(context)))
-        else
-          _Card(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            child: FutureBuilder<TrafficIcons>(
-              future: _icons,
-              builder: (context, state) => Column(
-                children: [
-                  for (var i = 0; i < apps.length; i++) ...[
-                    if (i > 0) const _Hairline(),
-                    _AppTile(
-                      app: apps[i],
-                      icons: state.data?.iconUris(apps[i].name) ?? const [],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
+          _Card(child: Text('暂无可识别的应用流量。', style: _bodyStyle(context))),
       ],
     );
   }
+}
+
+class _AppList extends StatefulWidget {
+  const _AppList({required this.apps, required this.endpoint});
+
+  final List<TrafficApp> apps;
+  final String endpoint;
+
+  @override
+  State<_AppList> createState() => _AppListState();
+}
+
+class _AppListState extends State<_AppList> {
+  late Future<TrafficIcons> _icons;
+  DateTime _iconsLoadedAt = DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadIcons();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AppList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.endpoint != widget.endpoint) {
+      _loadIcons();
+    } else if (DateTime.now().difference(_iconsLoadedAt).inSeconds >= 60) {
+      _iconsLoadedAt = DateTime.now();
+      _icons = _icons.then((catalog) => catalog.refreshWebsites());
+    }
+  }
+
+  void _loadIcons() {
+    _iconsLoadedAt = DateTime.now();
+    _icons = TrafficIcons.load(Uri.parse(widget.endpoint));
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<TrafficIcons>(
+    future: _icons,
+    builder: (context, state) => DecoratedSliver(
+      decoration: _cardDecoration(context),
+      sliver: SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 7),
+        sliver: SliverList.builder(
+          itemCount: widget.apps.length,
+          addAutomaticKeepAlives: false,
+          itemBuilder: (context, i) {
+            final app = widget.apps[i];
+            return Column(
+              children: [
+                if (i > 0) const _Hairline(),
+                _AppTile(
+                  app: app,
+                  icons: state.data?.iconUris(app.name) ?? const [],
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    ),
+  );
 }
 
 class _AppTile extends StatelessWidget {

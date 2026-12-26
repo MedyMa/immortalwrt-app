@@ -10,6 +10,7 @@ class _Overview extends StatelessWidget {
     required this.endpoint,
     required this.onOpen,
     this.liveSnapshot,
+    this.brief,
     this.error,
   });
 
@@ -18,10 +19,13 @@ class _Overview extends StatelessWidget {
   final ValueChanged<int> onOpen;
   final String? error;
   final ValueListenable<RouterSnapshot?>? liveSnapshot;
+  final RouterSnapshot? brief;
 
   @override
   Widget build(BuildContext context) {
-    final summary = snapshot.summary;
+    final summary = brief?.summary ?? snapshot.summary;
+    final memory = brief?.memory ?? snapshot.memory;
+    final wifi = brief?.wifiError == null ? brief ?? snapshot : snapshot;
     final offline = error != null;
 
     final down = summary?.headlineDown;
@@ -33,9 +37,10 @@ class _Overview extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         RepaintBoundary(
-          child: liveSnapshot == null
+          child: liveSnapshot == null || brief != null
               ? _OverviewConnection(
-                  snapshot: snapshot,
+                  snapshot: brief ?? snapshot,
+                  cached: brief != null,
                   endpoint: endpoint,
                   error: error,
                   onOpen: onOpen,
@@ -118,9 +123,9 @@ class _Overview extends StatelessWidget {
               _InfoRow(
                 icon: Icons.storage_rounded,
                 label: '内存使用率',
-                value: snapshot.memory == null
+                value: memory == null
                     ? '未获取'
-                    : '${snapshot.memory!.usedPercent.toStringAsFixed(0)}%',
+                    : '${memory.usedPercent.toStringAsFixed(0)}%',
               ),
               const _Hairline(),
               _InfoRow(
@@ -151,7 +156,7 @@ class _Overview extends StatelessWidget {
               _InfoRow(
                 icon: Icons.devices_rounded,
                 label: '有流量记录的设备',
-                value: summary == null
+                value: snapshot.summary == null || identical(snapshot, brief)
                     ? '—'
                     : '${_DeviceIndex.of(snapshot).rows.where((row) => row.hasTraffic).length}',
                 onTap: () => onOpen(1),
@@ -160,16 +165,16 @@ class _Overview extends StatelessWidget {
               _InfoRow(
                 icon: Icons.wifi_rounded,
                 label: 'BE14 无线状态',
-                value: snapshot.wifiError != null
+                value: wifi.wifiError != null
                     ? '不可用'
-                    : '${snapshot.radios.where((radio) => radio.up).length} 个射频已启用',
+                    : '${wifi.radios.where((radio) => radio.up).length} 个射频已启用',
                 onTap: () => onOpen(2),
               ),
               const _Hairline(),
               _InfoRow(
                 icon: Icons.memory_rounded,
                 label: '系统运行时间',
-                value: _uptime(snapshot.uptimeSeconds),
+                value: _uptime(brief?.uptimeSeconds ?? snapshot.uptimeSeconds),
               ),
             ],
           ),
@@ -189,12 +194,31 @@ class _Overview extends StatelessWidget {
 /// Only this area rebuilds for the one-second live poll. Hardware and chrome
 /// keep their last full-refresh widgets; error/recovery still rebuilds the page.
 class _OverviewConnection extends StatelessWidget {
+  static bool _stale(RouterSnapshot sample) {
+    final collected = sample.summary?.collectedAt;
+    return collected != null &&
+        sample.fetchedAt.difference(collected) > const Duration(seconds: 60);
+  }
+
+  // A heartbeat with identical rates has no visible effect until the clock
+  // or freshness changes. Keep the newest sample in the session regardless.
+  static bool sameDisplay(RouterSnapshot a, RouterSnapshot b) =>
+      a.fetchedAt.hour == b.fetchedAt.hour &&
+      a.fetchedAt.minute == b.fetchedAt.minute &&
+      _stale(a) == _stale(b) &&
+      (a.summary == null) == (b.summary == null) &&
+      a.live?.ready == b.live?.ready &&
+      a.live?.downBytesPerSecond == b.live?.downBytesPerSecond &&
+      a.live?.upBytesPerSecond == b.live?.upBytesPerSecond;
+
   const _OverviewConnection({
     required this.snapshot,
     required this.endpoint,
     required this.onOpen,
+    this.cached = false,
     this.error,
   });
+  final bool cached;
   final RouterSnapshot snapshot;
   final String endpoint;
   final ValueChanged<int> onOpen;
@@ -202,10 +226,7 @@ class _OverviewConnection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final collected = snapshot.summary?.collectedAt;
-    final stale =
-        collected != null &&
-        snapshot.fetchedAt.difference(collected) > const Duration(seconds: 60);
+    final stale = _stale(snapshot);
     final offline = error != null;
     final missing = snapshot.summary == null && snapshot.live == null;
     final remote = endpoint.startsWith('https://');
@@ -219,29 +240,35 @@ class _OverviewConnection extends StatelessWidget {
           identity: remote ? 'MT7988 · 远程连接' : 'MT7988 · 本地连接',
           stateLabel: offline
               ? '连接中断'
+              : cached
+              ? '核对中'
               : stale
               ? '数据延迟'
               : '已连接',
           stateColor: offline
               ? _red
-              : stale
+              : stale || cached
               ? _amber
               : _green,
           headline: offline
               ? '连接已中断'
+              : cached
+              ? '后台摘要'
               : stale
               ? '数据更新延迟'
               : missing
               ? '路由器已连接'
               : '',
-          detail: offline
+          detail: cached
+              ? '正在显示上次后台读取的状态'
+              : offline
               ? '显示上次成功读取的数据'
               : stale
               ? 'Traffic 采集已超过 60 秒未更新'
               : missing
               ? '未获取到 Traffic 采集数据'
               : '',
-          showTopology: !offline && !stale && !missing,
+          showTopology: !cached && !offline && !stale && !missing,
           onOpenDevices: () => onOpen(1),
           live: snapshot.live,
         ),

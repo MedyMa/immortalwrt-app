@@ -369,6 +369,7 @@ class _TrafficV2Api extends _FakeRouterApi {
     RouterSection section = RouterSection.all,
     RouterSnapshot? previous,
   }) async {
+    sections.add(section);
     if (section == RouterSection.live) return pending.future;
     final now = DateTime.now();
     final end = now.millisecondsSinceEpoch ~/ 1000;
@@ -1600,13 +1601,15 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('流量').last);
       await tester.pump();
-      await tester.scrollUntilVisible(find.text('Application 44'), 400);
+      expect(find.text('Application 44'), findsNothing);
       for (var i = 0; i < 45; i++) {
-        expect(
-          find.text(i.isEven ? 'Application $i' : 'site-$i.example.com'),
-          findsOneWidget,
+        final row = find.text(
+          i.isEven ? 'Application $i' : 'site-$i.example.com',
         );
+        if (row.evaluate().isEmpty) await tester.scrollUntilVisible(row, 200);
+        expect(row, findsOneWidget);
       }
+      expect(find.text('Application 0'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -2217,6 +2220,90 @@ void main() {
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets(
+    'resume replaces an interrupted startup and ignores its late error',
+    (tester) async {
+      final old = _PullRefreshApi()..gate = Completer<RouterSnapshot>();
+      final current = _FakeRouterApi();
+      var creates = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RouterHome(
+            storage: _MemoryStorage(),
+            apiFactory: (_) => creates++ == 0 ? old : current,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(old.sections, [RouterSection.overview]);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(current.sections, [RouterSection.overview]);
+      old.gate!.completeError(const RouterNetworkException('old request'));
+      await tester.pump();
+      expect(find.textContaining('old request'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(current.sections, [RouterSection.overview, RouterSection.live]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('offline startup backs off without a foreground polling loop', (
+    tester,
+  ) async {
+    var attempts = 0;
+    final healthy = _FakeRouterApi();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RouterHome(
+          storage: _MemoryStorage(),
+          apiFactory: (url) {
+            attempts++;
+            if (attempts > 2) return healthy;
+            return RouterApi(
+              url,
+              client: MockClient((_) async => http.Response('', 503)),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(attempts, 1);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(attempts, 2);
+    await tester.pump(const Duration(seconds: 1));
+    expect(attempts, 2);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(healthy.sections, [RouterSection.overview]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('resume does not wait on an abandoned live read', (tester) async {
+    final api = _TrafficV2Api();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.sections.last, RouterSection.live);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(api.sections.last, RouterSection.overview);
+    api.pending.completeError(const RouterNetworkException('stale live'));
+    await tester.pump();
+    expect(find.textContaining('stale live'), findsNothing);
+    expect(find.text('2.0 KiB/s'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('background pauses polling and resume refreshes visible page', (

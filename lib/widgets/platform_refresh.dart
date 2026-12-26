@@ -6,14 +6,27 @@ class _PlatformRefreshable extends StatelessWidget {
     required this.onRefresh,
     required this.padding,
     required this.children,
+    this.trailingSliver,
   });
 
   final Future<void> Function() onRefresh;
   final EdgeInsets padding;
   final List<Widget> children;
+  final Widget? trailingSliver;
 
   @override
   Widget build(BuildContext context) {
+    final content = [
+      SliverPadding(
+        padding: trailingSliver == null ? padding : padding.copyWith(bottom: 0),
+        sliver: SliverList.list(children: children),
+      ),
+      if (trailingSliver != null)
+        SliverPadding(
+          padding: padding.copyWith(top: 0),
+          sliver: trailingSliver!,
+        ),
+    ];
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       return CustomScrollView(
         key: const ValueKey('router-page-scroll'),
@@ -41,15 +54,7 @@ class _PlatformRefreshable extends StatelessWidget {
                   ),
                 ),
           ),
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(
-              padding.left,
-              padding.top,
-              padding.right,
-              padding.bottom,
-            ),
-            sliver: SliverList.list(children: children),
-          ),
+          ...content,
         ],
       );
     }
@@ -57,11 +62,10 @@ class _PlatformRefreshable extends StatelessWidget {
       edgeOffset: MediaQuery.viewPaddingOf(context).top,
       onRefresh: onRefresh,
       color: _blue,
-      child: ListView(
+      child: CustomScrollView(
         key: const ValueKey('router-page-scroll'),
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: padding,
-        children: children,
+        slivers: content,
       ),
     );
   }

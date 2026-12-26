@@ -1,18 +1,24 @@
+import BackgroundTasks
 import Flutter
+import Network
 import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let routerRefresh = RouterRefresh()
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    routerRefresh.register()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SystemTabBar") else { return }
+    routerRefresh.attach(registrar.messenger())
     registrar.register(SystemActionFactory(messenger: registrar.messenger()),
                        withId: "com.medyma.immortalwrt/action-button")
     registrar.register(SystemSymbolFactory(), withId: "com.medyma.immortalwrt/symbol")
@@ -23,6 +29,140 @@ import UIKit
     registrar.register(SystemGlassFactory(), withId: "com.medyma.immortalwrt/glass-surface")
     registrar.register(TrafficLinesFactory(messenger: registrar.messenger()),
                        withId: "com.medyma.immortalwrt/traffic-lines")
+  }
+}
+
+private final class RouterRefresh: NSObject {
+  private let identifier = (Bundle.main.bundleIdentifier ?? "") + ".router-refresh"
+  private let name = "com.medyma.immortalwrt/router-refresh"
+  private var interactive: FlutterMethodChannel?
+  private var headless: FlutterEngine?
+  private var worker: FlutterMethodChannel?
+  private var running: BGTask?
+  private var deadline: DispatchWorkItem?
+  private var monitor: NWPathMonitor?
+  private var previousPath: NWPath?
+
+  func register() {
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { [weak self] task in
+      guard let self = self else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      self.start(task)
+    }
+    NotificationCenter.default.addObserver(self, selector: #selector(foreground),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(background),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+  }
+
+  func attach(_ messenger: FlutterBinaryMessenger) {
+    interactive = FlutterMethodChannel(name: name, binaryMessenger: messenger)
+    interactive?.setMethodCallHandler { [weak self] call, reply in
+      guard let self = self else { reply(FlutterMethodNotImplemented); return }
+      switch call.method {
+      case "schedule":
+        do {
+          try self.schedule()
+          reply(nil)
+        } catch {
+          reply(FlutterError(code: "scheduler", message: "Background refresh unavailable", details: nil))
+        }
+      case "cancel":
+        if let task = self.running { self.finish(task, nil) }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: self.identifier)
+        reply(nil)
+      default: reply(FlutterMethodNotImplemented)
+      }
+    }
+    if UIApplication.shared.applicationState == .active { foreground() }
+  }
+
+  @objc private func foreground() {
+    if let task = running { finish(task, nil) }
+    guard monitor == nil else { return }
+    let observer = NWPathMonitor()
+    monitor = observer
+    observer.pathUpdateHandler = { [weak self, weak observer] path in
+      guard let self = self, let observer = observer, self.monitor === observer else { return }
+      defer { self.previousPath = path }
+      if let previous = self.previousPath, previous != path, path.status == .satisfied {
+        self.interactive?.invokeMethod("network", arguments: nil)
+      }
+    }
+    observer.start(queue: .main)
+  }
+
+  @objc private func background() {
+    monitor?.cancel()
+    monitor = nil
+    previousPath = nil
+  }
+
+  private func schedule() throws {
+    let request = BGAppRefreshTaskRequest(identifier: identifier)
+    request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+    try BGTaskScheduler.shared.submit(request)
+  }
+
+  private func start(_ task: BGTask) {
+    try? schedule()
+    guard running == nil, UIApplication.shared.applicationState == .background,
+          UIApplication.shared.isProtectedDataAvailable else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    running = task
+    task.expirationHandler = { [weak self, weak task] in
+      DispatchQueue.main.async {
+        if let task = task { self?.finish(task, nil) }
+      }
+    }
+    let timeout = DispatchWorkItem { [weak self, weak task] in
+      if let task = task { self?.finish(task, nil) }
+    }
+    deadline = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 22, execute: timeout)
+    if let channel = interactive {
+      channel.invokeMethod("refresh", arguments: nil) { [weak self, weak task] value in
+        if let task = task { self?.finish(task, value as? String) }
+      }
+      return
+    }
+    let engine = FlutterEngine(name: "router-refresh", project: nil, allowHeadlessExecution: true)
+    headless = engine
+    guard engine.run(withEntrypoint: "refreshRouter") else {
+      finish(task, nil)
+      return
+    }
+    GeneratedPluginRegistrant.register(with: engine)
+    worker = FlutterMethodChannel(name: name, binaryMessenger: engine.binaryMessenger)
+    worker?.setMethodCallHandler { [weak self, weak task] call, reply in
+      guard call.method == "done" else { reply(FlutterMethodNotImplemented); return }
+      let result = call.arguments as? String
+      reply(nil)
+      DispatchQueue.main.async {
+        if let task = task { self?.finish(task, result) }
+      }
+    }
+  }
+
+  private func finish(_ task: BGTask, _ result: String?) {
+    guard running === task else { return }
+    running = nil
+    deadline?.cancel()
+    deadline = nil
+    task.expirationHandler = nil
+    if result == "stop" { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
+    if headless == nil && result == nil {
+      interactive?.invokeMethod("stop", arguments: nil)
+    }
+    worker?.setMethodCallHandler(nil)
+    worker = nil
+    headless?.destroyContext()
+    headless = nil
+    task.setTaskCompleted(success: result == "ok" || result == "skip" || result == "stop")
   }
 }
 

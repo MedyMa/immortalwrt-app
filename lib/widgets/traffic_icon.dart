@@ -12,6 +12,16 @@ import '../services/website_host.dart';
 
 /// Only reads same-origin router cache URLs supplied by TrafficIcons.
 class TrafficIcon extends StatefulWidget {
+  static void clearCache() => _iconCache.clear();
+
+  static void suspendLoads() {
+    _loadGeneration++;
+    for (final client in _clients) {
+      client.close();
+    }
+    _iconCache.removeWhere((_, entry) => !entry.finished);
+  }
+
   const TrafficIcon({
     super.key,
     required this.name,
@@ -70,6 +80,7 @@ class _TrafficIconState extends State<TrafficIcon> {
   void didUpdateWidget(TrafficIcon oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.uri != widget.uri ||
+        (!_started && _bytes == null && _attemptedAt == null) ||
         oldWidget.name != widget.name ||
         !listEquals(oldWidget.alternatives, widget.alternatives) ||
         (_bytes == null &&
@@ -90,7 +101,13 @@ class _TrafficIconState extends State<TrafficIcon> {
   }
 
   Future<void> _tryLoad() async {
-    if (!mounted || _started || _sources.isEmpty) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (!mounted ||
+        _started ||
+        _sources.isEmpty ||
+        lifecycle == AppLifecycleState.hidden ||
+        lifecycle == AppLifecycleState.paused ||
+        _position?.isScrollingNotifier.value == true) {
       return;
     }
     if (_bundledArtwork != null) {
@@ -105,6 +122,7 @@ class _TrafficIconState extends State<TrafficIcon> {
     _started = true;
     _attemptedAt = DateTime.now();
     final generation = _generation;
+    final network = _loadGeneration;
     final sources = _sources;
     while (_candidate < sources.length) {
       final uri = sources[_candidate++];
@@ -118,6 +136,13 @@ class _TrafficIconState extends State<TrafficIcon> {
         bytes = null;
       }
       if (!mounted || _generation != generation) return;
+      if (network != _loadGeneration) {
+        _candidate = 0;
+        _started = false;
+        _attemptedAt = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) => _tryLoad());
+        return;
+      }
       if (bytes != null) {
         setState(() {
           _bytes = bytes;
@@ -260,8 +285,11 @@ class _CachedTrafficIcon {
   late final Future<Uint8List?> result;
   final createdAt = DateTime.now();
   bool failed = false;
+  bool finished = false;
 }
 
+int _loadGeneration = 0;
+final _clients = <http.Client>{};
 final _iconCache = <String, _CachedTrafficIcon>{};
 final _iconWaiters = Queue<Completer<void>>();
 int _activeRequests = 0;
@@ -291,6 +319,7 @@ Future<Uint8List?> _loadCachedIcon(Uri uri) {
     _iconCache.remove(_iconCache.keys.first);
   }
   final entry = _CachedTrafficIcon();
+  final generation = _loadGeneration;
   _iconCache[key] = entry;
   entry.result =
       (() async {
@@ -305,6 +334,8 @@ Future<Uint8List?> _loadCachedIcon(Uri uri) {
         }
         final client = http.Client();
         try {
+          if (generation != _loadGeneration) return null;
+          _clients.add(client);
           return await (() async {
             final response = await client.send(
               http.Request('GET', uri)..followRedirects = false,
@@ -327,6 +358,7 @@ Future<Uint8List?> _loadCachedIcon(Uri uri) {
         } catch (_) {
           return null;
         } finally {
+          _clients.remove(client);
           client.close();
           if (_iconWaiters.isNotEmpty) {
             _iconWaiters.removeFirst().complete();
@@ -335,6 +367,7 @@ Future<Uint8List?> _loadCachedIcon(Uri uri) {
           }
         }
       })().then((bytes) {
+        entry.finished = true;
         entry.failed = bytes == null;
         return bytes;
       });
