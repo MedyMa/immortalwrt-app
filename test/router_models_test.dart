@@ -204,8 +204,23 @@ void main() {
       ],
     });
     expect(history.points.length, 2);
+    expect(history.points.first.downBytesPerSecond, 500);
+    expect(history.points.first.upBytesPerSecond, 1000);
     expect(history.points.first.txFailurePercent, 6);
     expect(history.points.last.rxCrcPercent, isNull);
+  });
+
+  test('Wi-Fi quality rejects clock rollback and expired values', () {
+    final now = DateTime.utc(2026, 12, 26);
+    final point = WifiPoint(
+      at: now,
+      radio: '5g',
+      downBytesPerSecond: 20,
+      upBytesPerSecond: 10,
+    );
+    expect(point.isRecent(now.subtract(const Duration(seconds: 1))), isFalse);
+    expect(point.isRecent(now.add(const Duration(seconds: 179))), isTrue);
+    expect(point.isRecent(now.add(const Duration(minutes: 3))), isFalse);
   });
 
   test('system memory and SFP statuses preserve unavailable values', () {

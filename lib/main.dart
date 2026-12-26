@@ -279,6 +279,13 @@ class _ImmortalWrtAppState extends State<ImmortalWrtApp>
   }
 }
 
+// Start-to-start cadence without parallel polls or bursts on a slow route.
+Duration _pollDelay(Duration interval, Duration elapsed) {
+  final remaining = interval - elapsed;
+  const floor = Duration(milliseconds: 250);
+  return remaining < floor ? floor : remaining;
+}
+
 class RouterHome extends StatefulWidget {
   const RouterHome({
     super.key,
@@ -405,11 +412,14 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
   void _invalidate({bool resetNetwork = false}) {
     _requestVersion++;
     _timer?.cancel();
+    // A manual refresh or tab switch can supersede a debounced route change.
+    // Drop the old sockets even if the debounce callback never gets to run.
+    final routeChanged = _networkChange?.isActive == true;
     _networkChange?.cancel();
     _activeRefresh = null;
     _connecting?.close();
     _connecting = null;
-    _api?.cancelPending(resetNetwork: resetNetwork);
+    _api?.cancelPending(resetNetwork: resetNetwork || routeChanged);
   }
 
   void _networkChanged() {
@@ -454,13 +464,20 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     return Duration(seconds: seconds);
   }
 
-  void _startPolling() {
+  void _startPolling([Duration spent = Duration.zero]) {
     _timer?.cancel();
     if (!_foreground || _api == null || _requiresLogin || _disconnecting) {
       return;
     }
     final live = _tab == 0 && _snapshot?.liveUnavailable != true;
-    _timer = Timer(Duration(seconds: live ? 1 : 15), () {
+    final interval = Duration(
+      seconds: live
+          ? 1
+          : _tab == 2
+          ? 5
+          : 15,
+    );
+    _timer = Timer(_pollDelay(interval, spent), () {
       final last = _lastFullRefresh;
       final elapsed = last == null ? null : DateTime.now().difference(last);
       _refresh(
@@ -665,7 +682,16 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _refresh({bool liveOnly = false}) async {
+  Future<void> _pullToRefresh() {
+    // A pull must not disappear into a pending status-only poll.
+    if (!_loading &&
+        (_activeRefresh != null || _networkChange?.isActive == true)) {
+      _invalidate();
+    }
+    return _refresh(manual: true);
+  }
+
+  Future<void> _refresh({bool liveOnly = false, bool manual = false}) async {
     final api = _api;
     if (api == null ||
         _loading ||
@@ -678,7 +704,12 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
     _timer?.cancel();
     final version = ++_requestVersion;
     _activeRefresh = version;
-    final section = liveOnly ? RouterSection.live : _section;
+    final started = Stopwatch()..start();
+    final section = liveOnly
+        ? RouterSection.live
+        : manual && _tab == 2
+        ? RouterSection.wifiRefresh
+        : _section;
     try {
       final session = RouterSession(api, () async {
         if (!_current(version)) return null;
@@ -714,7 +745,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
           if (!liveOnly) _lastFullRefresh = DateTime.now();
         });
       }
-      _startPolling();
+      _startPolling(started.elapsed);
     } catch (error) {
       if (!_current(version)) return;
       if (_authError(error)) {
@@ -920,7 +951,7 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                         : NotificationListener<ScrollNotification>(
                             onNotification: _onScroll,
                             child: _PlatformRefreshable(
-                              onRefresh: _refresh,
+                              onRefresh: _pullToRefresh,
                               trailingSliver: apps == null || apps.isEmpty
                                   ? null
                                   : _AppList(apps: apps, endpoint: _url),
@@ -965,7 +996,19 @@ class _RouterHomeState extends State<RouterHome> with WidgetsBindingObserver {
                                     onOpen: _selectTab,
                                   ),
                                 if (_tab == 1) _Devices(snapshot: snapshot),
-                                if (_tab == 2) _Wifi(snapshot: snapshot),
+                                if (_tab == 2)
+                                  _Wifi(
+                                    key: const ValueKey('router-wifi-page'),
+                                    snapshot: snapshot,
+                                    current:
+                                        _foreground &&
+                                        !_checking &&
+                                        !_loading &&
+                                        !_requiresLogin &&
+                                        !_disconnecting &&
+                                        _error == null &&
+                                        snapshot.wifiError == null,
+                                  ),
                                 if (_tab == 3) _Traffic(snapshot: snapshot),
                               ],
                             ),

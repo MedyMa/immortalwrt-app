@@ -310,24 +310,28 @@ class _ManyAppsApi extends _FakeRouterApi {
 }
 
 class _WifiApi extends _FakeRouterApi {
+  bool shared = false;
+
   @override
   Future<RouterSnapshot> fetch({
     RouterSection section = RouterSection.all,
     RouterSnapshot? previous,
   }) async => RouterSnapshot(
     fetchedAt: DateTime.now(),
-    radios: const [
+    radios: [
       WifiRadio(
         name: 'MT7990_1_1',
+        ifname: shared ? 'rai0' : 'ra0',
         up: true,
-        ssids: [],
+        ssids: const [],
         clientCount: null,
         band: '2g',
         channel: 3,
         htmode: 'EHT40',
       ),
-      WifiRadio(
+      const WifiRadio(
         name: 'MT7990_1_2',
+        ifname: 'rai0',
         up: true,
         ssids: [],
         clientCount: null,
@@ -1920,12 +1924,10 @@ void main() {
   testWidgets('Wi-Fi channel view selects 5 GHz and shows measured history', (
     tester,
   ) async {
+    final api = _WifiApi();
     await tester.pumpWidget(
       MaterialApp(
-        home: RouterHome(
-          storage: _MemoryStorage(),
-          apiFactory: (_) => _WifiApi(),
-        ),
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
       ),
     );
     await tester.pump();
@@ -1942,10 +1944,79 @@ void main() {
     expect(find.text('RX CRC'), findsWidgets);
     expect(find.text('12%'), findsOneWidget);
     expect(find.text('BSSID 02:11:22:33:44:55'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    expect(find.text('链路质量'), findsOneWidget);
+    expect(find.text('无线活动'), findsOneWidget);
+    expect(find.text('下载'), findsOneWidget);
+    expect(find.text('上传'), findsOneWidget);
+    expect(find.textContaining('当前 '), findsNothing);
     await tester.tap(find.text('2.4 GHz'));
     await tester.pump();
     expect(find.textContaining('3 · 40 MHz'), findsOneWidget);
     expect(find.text('暂无质量历史'), findsOneWidget);
+  });
+
+  testWidgets('shared AP history is not attributed to a single band', (
+    tester,
+  ) async {
+    final api = _WifiApi()..shared = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Wi-Fi'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('当前 '), findsNothing);
+    expect(find.text('暂无活动历史'), findsOneWidget);
+    expect(find.text('暂无质量历史'), findsOneWidget);
+    api.shared = false;
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    expect(find.text('12%'), findsOneWidget);
+    expect(find.text('暂无活动历史'), findsNothing);
+    expect(find.textContaining('当前 '), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Wi-Fi polls status every five seconds only in the foreground', (
+    tester,
+  ) async {
+    final api = _FakeRouterApi();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RouterHome(storage: _MemoryStorage(), apiFactory: (_) => api),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Wi-Fi'),
+      ),
+    );
+    await tester.pump();
+    expect(api.sections.last, RouterSection.wifi);
+    api.sections.clear();
+    await tester.pump(const Duration(seconds: 4));
+    expect(api.sections, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.sections, [RouterSection.wifi]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 10));
+    expect(api.sections, [RouterSection.wifi]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(api.sections, [RouterSection.wifi, RouterSection.wifi]);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('healthy overview shows device to router to internet topology', (

@@ -1,8 +1,13 @@
 part of '../main.dart';
 
 class _Wifi extends StatefulWidget {
-  const _Wifi({required this.snapshot});
+  const _Wifi({
+    required super.key,
+    required this.snapshot,
+    required this.current,
+  });
   final RouterSnapshot snapshot;
+  final bool current;
   @override
   State<_Wifi> createState() => _WifiState();
 }
@@ -42,14 +47,24 @@ class _WifiState extends State<_Wifi> {
         radios.where((r) => r.name == _selected).firstOrNull ??
         radios.where((r) => r.band == '5g').firstOrNull ??
         radios.firstOrNull;
-    _updateCharts(radio?.name);
+    final active = radios.where((r) => r.up).length;
+    // The history collector reads interface-wide counters. A shared MLO
+    // interface cannot be attributed to one band.
+    final ifname = radio?.ifname;
+    final shared =
+        ifname != null &&
+        ifname.isNotEmpty &&
+        radios.any((r) => r != radio && r.up && r.ifname == ifname);
+    _updateCharts(shared ? null : radio?.name);
     final lastPoint = _lastPoint;
     final latest =
-        lastPoint != null &&
-            DateTime.now().difference(lastPoint.at) < const Duration(minutes: 3)
+        widget.current &&
+            radio?.up == true &&
+            widget.snapshot.wifiHistoryError == null &&
+            lastPoint != null &&
+            lastPoint.isRecent(DateTime.now())
         ? lastPoint
         : null;
-    final active = radios.where((r) => r.up).length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -200,12 +215,6 @@ class _WifiState extends State<_Wifi> {
                   _ChartEmpty('暂无活动历史'),
                 const SizedBox(height: 9),
                 const _WifiLegend('下载', '上传', _blue, _violet),
-                const SizedBox(height: 12),
-                Text(
-                  '当前 ${latest == null ? '—' : formatRate(latest.downBytesPerSecond)} ↓   '
-                  '${latest == null ? '—' : formatRate(latest.upBytesPerSecond)} ↑',
-                  style: _bodyStyle(context),
-                ),
               ],
             ),
           ),

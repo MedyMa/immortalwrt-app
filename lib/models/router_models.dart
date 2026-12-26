@@ -602,6 +602,11 @@ class WifiPoint {
   final double upBytesPerSecond;
   final double? txFailurePercent;
   final double? rxCrcPercent;
+
+  bool isRecent(DateTime now) {
+    final age = now.difference(at);
+    return !age.isNegative && age < const Duration(minutes: 3);
+  }
 }
 
 class WifiHistory {
@@ -643,8 +648,9 @@ class WifiHistory {
           ? int.tryParse(raw[0] as String) ?? 0
           : _counter(raw[0]) ?? 0;
       final radio = raw[1];
-      final down = raw[2];
-      final up = raw[3];
+      // wifi-delta.awk emits AP RX (client upload), then TX (download).
+      final up = raw[2];
+      final down = raw[3];
       if (epoch <= 0 ||
           epoch > 8640000000000 ||
           radio is! String ||

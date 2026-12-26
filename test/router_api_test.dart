@@ -953,45 +953,113 @@ void main() {
     },
   );
 
+  test('an interrupted response is a retryable network error', () async {
+    final api = RouterApi(
+      Uri.parse('https://router.example.com'),
+      client: MockClient(
+        (request) async => throw const HttpException('stream closed'),
+      ),
+    );
+    addTearDown(api.close);
+    await expectLater(
+      api.login('u', 'p'),
+      throwsA(isA<RouterNetworkException>()),
+    );
+  });
+
   test(
-    'Wi-Fi history is read at most once per minute and retained between polls',
+    'Wi-Fi history follows the next router sample and allows a manual refresh',
     () async {
-      final methods = <String>[];
+      var now = DateTime.fromMillisecondsSinceEpoch(1720000050000);
+      var reads = 0;
       final api = RouterApi(
         Uri.parse('https://router.example.com'),
+        clock: () => now,
         client: MockClient((request) async {
           final method =
-              ((jsonDecode(request.body) as Map)['params'] as List)[2]
-                  as String;
-          methods.add(method);
-          final data = switch (method) {
+              ((jsonDecode(request.body) as Map)['params'] as List)[2];
+          if (method == 'getWirelessHistory') reads++;
+          final result = switch (method) {
             'login' => {'ubus_rpc_session': 's'},
             'getWirelessHistory' => {
-              'interval': 60,
+              'interval': 300,
               'points': [
-                [1720000000, 'MT7990_1_2', 100, 200, 6, 16],
+                [1720000000 + (reads - 1) * 60, 'wifi1', 100, 200, 6, 16],
               ],
             },
             _ => <String, dynamic>{},
           };
           return http.Response(
             jsonEncode({
-              'result': [0, data],
+              'result': [0, result],
             }),
             200,
           );
         }),
       );
+      addTearDown(api.close);
       await api.login('u', 'p');
-      final first = await api.fetch(section: RouterSection.wifi);
-      final second = await api.fetch(
+      var snapshot = await api.fetch(section: RouterSection.wifi);
+      now = now.add(const Duration(seconds: 5));
+      snapshot = await api.fetch(
         section: RouterSection.wifi,
-        previous: first,
+        previous: snapshot,
       );
-      expect(methods.where((item) => item == 'getWirelessHistory').length, 1);
-      expect(second.wifiHistory?.points.single.txFailurePercent, 6);
+      expect(reads, 1);
+      now = now.add(const Duration(seconds: 10));
+      snapshot = await api.fetch(
+        section: RouterSection.wifi,
+        previous: snapshot,
+      );
+      expect(reads, 2);
+      await api.fetch(section: RouterSection.wifiRefresh, previous: snapshot);
+      expect(reads, 3);
     },
   );
+
+  test('Wi-Fi history is retained between adjacent status polls', () async {
+    final methods = <String>[];
+    final api = RouterApi(
+      Uri.parse('https://router.example.com'),
+      client: MockClient((request) async {
+        final method =
+            ((jsonDecode(request.body) as Map)['params'] as List)[2] as String;
+        methods.add(method);
+        final data = switch (method) {
+          'login' => {'ubus_rpc_session': 's'},
+          'getWirelessHistory' => {
+            'interval': 60,
+            'points': [
+              [1720000000, 'MT7990_1_2', 100, 200, 6, 16],
+            ],
+          },
+          _ => <String, dynamic>{},
+        };
+        return http.Response(
+          jsonEncode({
+            'result': [0, data],
+          }),
+          200,
+        );
+      }),
+    );
+    await api.login('u', 'p');
+    final first = await api.fetch(section: RouterSection.wifi);
+    final second = await api.fetch(
+      section: RouterSection.wifi,
+      previous: first,
+    );
+    expect(
+      methods,
+      unorderedEquals([
+        'login',
+        'getWirelessStatus',
+        'getWirelessHistory',
+        'getWirelessStatus',
+      ]),
+    );
+    expect(second.wifiHistory?.points.single.txFailurePercent, 6);
+  });
 
   test('Wi-Fi method failure keeps the router connected', () async {
     final api = RouterApi(

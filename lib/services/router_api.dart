@@ -44,7 +44,16 @@ class RouterAccessDeniedException extends RouterApiException {
   const RouterAccessDeniedException() : super('账号无此页面的读取权限，请检查 ubus ACL');
 }
 
-enum RouterSection { all, overview, devices, wifi, traffic, live, background }
+enum RouterSection {
+  all,
+  overview,
+  devices,
+  wifi,
+  wifiRefresh,
+  traffic,
+  live,
+  background,
+}
 
 class _ReadSpec {
   const _ReadSpec(this.key, this.object, this.method, [this.args = const {}]);
@@ -196,6 +205,8 @@ class RouterApi {
       );
     } on http.ClientException {
       throw const RouterNetworkException('网络请求失败，请检查远程入口');
+    } on IOException {
+      throw const RouterNetworkException('网络传输中断，请检查路由器或远程入口');
     } finally {
       _pending.remove(abort);
     }
@@ -358,6 +369,32 @@ class RouterApi {
     }
   }
 
+  bool _wifiHistoryDue(RouterSnapshot? previous) {
+    if (previous == null) return true;
+    final fetched = previous.wifiHistoryFetchedAt;
+    if (fetched == null) return true;
+    final now = _clock();
+    final elapsed = now.difference(fetched);
+    if (elapsed.isNegative || elapsed >= const Duration(minutes: 1)) {
+      return true;
+    }
+    if (elapsed < const Duration(seconds: 15)) return false;
+    if (previous.wifiHistoryError != null) return true;
+    // The collector replaces the tail of the five-minute bucket every
+    // minute. Schedule against the sample, not the time the tab was opened.
+    DateTime? newest;
+    for (final point in previous.wifiHistory?.points ?? const <WifiPoint>[]) {
+      if (!point.at.isAfter(now) &&
+          (newest == null || point.at.isAfter(newest))) {
+        newest = point.at;
+      }
+    }
+    if (newest == null) return true;
+    final age = now.difference(newest);
+    return age >= const Duration(seconds: 62) &&
+        age <= const Duration(minutes: 3);
+  }
+
   Future<RouterSnapshot> fetch({
     RouterSection section = RouterSection.all,
     RouterSnapshot? previous,
@@ -397,11 +434,8 @@ class RouterApi {
     const devices = _ReadSpec('devices', 'luci-rpc', 'getDHCPLeases');
     const hints = _ReadSpec('hostHints', 'luci-rpc', 'getHostHints');
     const interfaces = _ReadSpec('interfaces', 'network.interface', 'dump');
-    final readHistory =
-        section == RouterSection.wifi &&
-        (previous?.wifiHistoryFetchedAt == null ||
-            DateTime.now().difference(previous!.wifiHistoryFetchedAt!) >=
-                const Duration(minutes: 1));
+    final isWifi =
+        section == RouterSection.wifi || section == RouterSection.wifiRefresh;
     final specs = switch (section) {
       RouterSection.overview => [
         summary,
@@ -417,7 +451,11 @@ class RouterApi {
         if (readNpu) npu,
       ],
       RouterSection.devices => [summary, devices, hints, interfaces],
-      RouterSection.wifi => [wifi, if (readHistory) wifiHistory],
+      RouterSection.wifi || RouterSection.wifiRefresh => [
+        wifi,
+        if (section == RouterSection.wifiRefresh || _wifiHistoryDue(previous))
+          wifiHistory,
+      ],
       RouterSection.traffic => [window, series],
       RouterSection.live => [live],
       RouterSection.background => [system, summary, wifi],
@@ -436,6 +474,7 @@ class RouterApi {
         interfaces,
       ],
     };
+    CpuCounters? secondCpu;
     Future<_ReadResult> safe(_ReadSpec spec) async {
       try {
         final result =
@@ -454,6 +493,20 @@ class RouterApi {
                 ? '未安装 NPU 使用率组件 mtk-tops-accounting'
                 : 'NPU 使用率暂时不可用',
           );
+        }
+        // Start the second CPU sample while the other overview RPCs are
+        // still running instead of adding 350 ms plus an RTT to the slowest.
+        if (spec.key == 'metrics' &&
+            previous?.cpuCounters == null &&
+            CpuCounters.fromJson(result['cpu']) != null) {
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+          _guard(generation);
+          try {
+            final second = await _call(spec.object, spec.method, spec.args);
+            secondCpu = CpuCounters.fromJson(second['cpu']);
+          } on RouterApiException {
+            // The first response still supplies temperatures and a baseline.
+          }
         }
         return _ReadResult(spec.key, result, null);
       } on RouterApiException catch (error) {
@@ -481,8 +534,7 @@ class RouterApi {
                 error is RouterMethodUnavailableException ||
                 error.message.contains('ubus 拒绝') ||
                 error.message.contains('独立状态组件') ||
-                (section == RouterSection.wifi &&
-                    error.message.contains('响应格式不正确')));
+                (isWifi && error.message.contains('响应格式不正确')));
       });
       if (!methodUnavailable) {
         throw failure ?? const RouterApiException('无法读取路由器状态');
@@ -538,22 +590,7 @@ class RouterApi {
     final firstCpu = metricsData == null
         ? null
         : CpuCounters.fromJson(metricsData['cpu']);
-    var cpuCounters = firstCpu;
-    if (firstCpu != null && previous?.cpuCounters == null) {
-      await Future<void>.delayed(const Duration(milliseconds: 350));
-      _guard(generation);
-      try {
-        final second = await _call(
-          'router.status',
-          'getSystemMetrics',
-          const {},
-        );
-        cpuCounters = CpuCounters.fromJson(second['cpu']) ?? firstCpu;
-      } on RouterApiException {
-        cpuCounters = firstCpu;
-      }
-    }
-    _guard(generation);
+    final cpuCounters = secondCpu ?? firstCpu;
     final devicesData = data('devices');
     return RouterSnapshot(
       fetchedAt: DateTime.now(),
@@ -582,7 +619,7 @@ class RouterApi {
               routerUtcOffset: _routerUtcOffset,
             ),
       wifiHistoryFetchedAt: byKey.containsKey('wifiHistory')
-          ? DateTime.now()
+          ? historyTime
           : previous?.wifiHistoryFetchedAt,
       wifiHistoryError: error('wifiHistory'),
       hostHints: byKey.containsKey('hostHints')
